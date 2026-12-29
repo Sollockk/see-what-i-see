@@ -137,6 +137,16 @@ def _stop_token_ids(tok) -> set:
     return stops
 
 
+def _chat_special_id(tok, token_str: str) -> Optional[int]:
+    try:
+        tid = tok.convert_tokens_to_ids(token_str)
+        if tid is not None and tid != tok.unk_token_id and int(tid) >= 0:
+            return int(tid)
+    except Exception:
+        pass
+    return None
+
+
 def _clean_chunk_for_beat(chunk_txt: str) -> str:
     return chunk_txt.replace("<think>", "").replace("</think>", "").strip()
 
@@ -863,26 +873,55 @@ class DualStreamEngineInstruct:
         except TypeError:
             prompt_str = self.tok_x.apply_chat_template(self.messages, tokenize=False, add_generation_prompt=True)
 
+        think_open_id = _chat_special_id(self.tok_x, "<think>")
+        think_close_id = _chat_special_id(self.tok_x, "</think>")
+        always_ban_ids = [
+            tid for s in ("<|im_start|>", "<tool_call>", "<tool_response>")
+            for tid in [_chat_special_id(self.tok_x, s)] if tid is not None
+        ]
+        # Pure-prose C4 fine-tuning slightly shifts special-token transition logits at the
+        # <think>\n boundary; enforce valid Qwen3 chat-template grammar (no empty/duplicate
+        # </think>, no nested <think> or stray <|im_start|>) while keeping 100% C4 weights.
+        prefix_str = ""
+        think_opened = False
+        closed_think = not self.enable_thinking
+        min_think_tokens = 12 if (self.enable_thinking and think_open_id is not None and think_close_id is not None) else 0
+        if self.enable_thinking and think_open_id is not None:
+            if not prompt_str.rstrip().endswith("<think>"):
+                prompt_str = prompt_str + "<think>\n"
+                prefix_str = "<think>\n"
+            think_opened = True
+            if on_token is not None and prefix_str:
+                on_token(prefix_str)
+
         p_ids = self.tok_x.encode(prompt_str, add_special_tokens=False)
         cur = torch.tensor([p_ids], device=self.device, dtype=torch.long)
         out = self.subj(input_ids=cur, use_cache=True)
         pkv = out.past_key_values
         lg = out.logits[0, -1].float()
         gen_ids: List[int] = []
-        emitted_prev = ""
-        beat_start_char = 0
+        emitted_prev = prefix_str
+        beat_start_char = len(prefix_str)
         beat_tok_count = 0
         closed_think_fired = False
-        for _ in range(max_new_tokens):
+        for step in range(max_new_tokens):
+            for bid in always_ban_ids:
+                lg[bid] = -1e9
+            if think_open_id is not None and (think_opened or not self.enable_thinking):
+                lg[think_open_id] = -1e9
+            if think_close_id is not None and (closed_think or step < min_think_tokens):
+                lg[think_close_id] = -1e9
             if rep_penalty > 1.0 and gen_ids:
                 for pid in set(gen_ids):
                     lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
             nxt = _sample_next_token(lg, temperature=temperature, top_p=top_p, top_k=top_k)
             if nxt in stop_ids:
                 break
+            if think_close_id is not None and nxt == think_close_id:
+                closed_think = True
             gen_ids.append(nxt)
             beat_tok_count += 1
-            full_dec = self.tok_x.decode(gen_ids, skip_special_tokens=True)
+            full_dec = prefix_str + self.tok_x.decode(gen_ids, skip_special_tokens=True)
             if on_token is not None:
                 delta = full_dec[len(emitted_prev):]
                 if delta:
@@ -904,12 +943,13 @@ class DualStreamEngineInstruct:
             out = self.subj(input_ids=torch.tensor([[nxt]], device=self.device), past_key_values=pkv, use_cache=True)
             pkv = out.past_key_values
             lg = out.logits[0, -1].float()
-        reply = self.tok_x.decode(gen_ids, skip_special_tokens=True).strip()
+        reply = (prefix_str + self.tok_x.decode(gen_ids, skip_special_tokens=True)).strip()
         if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
             tail = _clean_chunk_for_beat(reply[beat_start_char:])
             if len(tail) >= 12:
                 on_beat(tail, "final")
-        self.messages.append({"role": "assistant", "content": reply})
+        hist_reply = reply.split("</think>", 1)[-1].strip() if "</think>" in reply else reply
+        self.messages.append({"role": "assistant", "content": hist_reply or reply})
         self.last_reply = reply
         return reply
 
