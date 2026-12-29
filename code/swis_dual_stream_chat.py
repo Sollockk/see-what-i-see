@@ -103,6 +103,72 @@ def _format_concepts(concepts: List[Tuple[str, float]]) -> str:
     return ", ".join(f"{w} ({d:+.2f})" for w, d in concepts)
 
 
+def _extract_visible_words(text: str) -> Tuple[set, str]:
+    low = text.lower()
+    buf: List[str] = []
+    words = set()
+    for ch in low:
+        if ch.isalnum():
+            buf.append(ch)
+        elif buf:
+            words.add("".join(buf))
+            buf = []
+    if buf:
+        words.add("".join(buf))
+    return words, low
+
+
+def _is_concept_spoken(word: str, visible_words: set, visible_lower: str) -> bool:
+    """True if word (or its 4+ char morphological stem) already appeared in visible prompt/CoT text."""
+    w = word.strip().lower()
+    if not w:
+        return True
+    if w in visible_words:
+        return True
+    if len(w) >= 4:
+        stem = w[:-1] if w.endswith(("s", "e")) else w
+        if len(stem) >= 4 and stem in visible_lower:
+            return True
+        if any(vw.startswith(w[:4]) or w.startswith(vw[:4]) for vw in visible_words if len(vw) >= 4):
+            return True
+    return False
+
+
+def _split_spoken_unspoken(
+    concepts: List[Tuple[str, float]], visible_text: str, *, min_lift: float = 2.0, max_unspoken: int = 5
+) -> Tuple[List[Tuple[str, float]], List[Tuple[str, float]]]:
+    vwords, vlow = _extract_visible_words(visible_text)
+    unspoken: List[Tuple[str, float]] = []
+    for w, d in concepts:
+        if d >= min_lift and not _is_concept_spoken(w, vwords, vlow):
+            unspoken.append((w, d))
+            if len(unspoken) >= max_unspoken:
+                break
+    return concepts[:5], unspoken
+
+
+def _parse_watch_spec(spec: str) -> Optional[Tuple[str, str, str]]:
+    parts = [p.strip() for p in spec.split("|") if p.strip()]
+    if len(parts) < 2:
+        return None
+    q = parts[2] if len(parts) >= 3 else "What concept or framing is active in the internal thought?"
+    return (parts[0], parts[1], q)
+
+
+def _format_watch_gauge(opt_a: str, opt_b: str, res: Dict[str, float], use_color: bool = True) -> str:
+    int_d = float(res["intact_prior_subtracted"])
+    rq_d = float(res["randomQ_prior_subtracted"])
+    net = int_d - rq_d
+    winner = opt_a if net >= 0 else opt_b
+    bar = _signal_bar(abs(net), max_val=3.5, width=6)
+    line = f"[WATCH] {opt_a} vs {opt_b} : net {net:+.2f} {bar} (intact {int_d:+.2f}, randQ {rq_d:+.2f}) -> {winner}"
+    if abs(net) >= 0.75:
+        return _ansi("1;33", line, use_color)
+    if abs(net) >= 0.30:
+        return _ansi("35", line, use_color)
+    return _ansi("90", line, use_color)
+
+
 def _sample_next_token(lg: torch.Tensor, *, temperature: float = 0.6, top_p: float = 0.95, top_k: int = 20) -> int:
     if temperature <= 1e-4:
         return int(lg.argmax().item())
@@ -399,19 +465,32 @@ class DualStreamEngine06B:
         stem: str,
         *,
         gamma: float = 0.8,
-        min_new_tokens: int = 24,
-        max_new_tokens: int = 120,
+        min_new_tokens: int = 12,
+        max_new_tokens: int = 40,
         plaus_alpha: float = 0.08,
         rep_penalty: float = 1.15,
         use_rand_q: bool = False,
+        contrast_mode: str = "randq",
+        stop_on_sentence: bool = True,
+        mom_list: Optional[List[List[torch.Tensor]]] = None,
         on_token=None,
     ) -> str:
-        if not self.moments_px:
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
             return "(no moments in bottleneck yet)"
-        kv_ext = self._build_aud_kv(use_rand_q=use_rand_q)
+        kv_ext = self._build_aud_kv_from(moms, use_rand_q=use_rand_q)
         Me = kv_ext[0][0].shape[2]
         sk_m = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
         sv_m = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
+
+        use_rq_contrast = (contrast_mode == "randq" and not use_rand_q)
+        if use_rq_contrast:
+            kv_c = self._build_aud_kv_from(moms, use_rand_q=True)
+            sk_c = [torch.cat([self.kby[l], kv_c[0][l]], dim=2) for l in range(self.aud.num_layers)]
+            sv_c = [torch.cat([self.vby[l], kv_c[1][l]], dim=2) for l in range(self.aud.num_layers)]
+            pos_c = 1 + Me
+        else:
+            sk_c, sv_c, pos_c = self.kby, self.vby, 1
 
         p_ids = self.tok_y.encode(stem, add_special_tokens=False)
         gen_ids = list(p_ids)
@@ -423,7 +502,7 @@ class DualStreamEngine06B:
         for step in range(max_new_tokens):
             cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
             lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
-            lg_0, _, _ = self.aud.forward_with_kv(cur, self.kby, self.vby, new_pos_start=1)
+            lg_0, _, _ = self.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
             lm_raw = lg_m[0, -1].float().clone()
             l0_raw = lg_0[0, -1].float().clone()
 
@@ -454,8 +533,11 @@ class DualStreamEngine06B:
                 if delta:
                     on_token(delta)
                     emitted_prev = full_dec
-            if step >= min_new_tokens and "\n\n" in full_dec:
-                break
+            if step >= min_new_tokens:
+                if "\n\n" in full_dec or "\n" in full_dec.lstrip():
+                    break
+                if stop_on_sentence and full_dec.rstrip().endswith((".", "!", "?")):
+                    break
 
         return self.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True).strip()
 
@@ -778,16 +860,27 @@ class DualStreamEngineInstruct:
 
     @torch.no_grad()
     def stream_comprehension(
-        self, stem: str, *, gamma: float = 0.8, min_new_tokens: int = 20, max_new_tokens: int = 80,
-        plaus_alpha: float = 0.08, rep_penalty: float = 1.15, use_rand_q: bool = False, on_token=None,
+        self, stem: str, *, gamma: float = 0.8, min_new_tokens: int = 12, max_new_tokens: int = 40,
+        plaus_alpha: float = 0.08, rep_penalty: float = 1.15, use_rand_q: bool = False,
+        contrast_mode: str = "randq", stop_on_sentence: bool = True,
+        mom_list: Optional[List[List[torch.Tensor]]] = None, on_token=None,
     ) -> str:
-        if not self.moments_px:
+        active_moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not active_moms:
             return "(no moments yet)"
-        active_moms = self.moments_px[-self.window_moments:]
         kv_ext = self._map_kv(active_moms, self.cal, self.aud, use_rand_q=use_rand_q, out_dtype=self.out_dtype)
         Me = kv_ext[0][0].shape[2]
         sk_m = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
         sv_m = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
+
+        use_rq_contrast = (contrast_mode == "randq" and not use_rand_q)
+        if use_rq_contrast:
+            kv_c = self._map_kv(active_moms, self.cal, self.aud, use_rand_q=True, out_dtype=self.out_dtype)
+            sk_c = [torch.cat([self.kby[l], kv_c[0][l]], dim=2) for l in range(self.aud.num_layers)]
+            sv_c = [torch.cat([self.vby[l], kv_c[1][l]], dim=2) for l in range(self.aud.num_layers)]
+            pos_c = 1 + Me
+        else:
+            sk_c, sv_c, pos_c = self.kby, self.vby, 1
 
         p_ids = self.tok_y.encode(stem, add_special_tokens=False)
         gen_ids = list(p_ids)
@@ -799,7 +892,7 @@ class DualStreamEngineInstruct:
         for step in range(max_new_tokens):
             cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
             lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
-            lg_0, _, _ = self.aud.forward_with_kv(cur, self.kby, self.vby, new_pos_start=1)
+            lg_0, _, _ = self.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
             lm_raw = lg_m[0, -1].float().clone()
             l0_raw = lg_0[0, -1].float().clone()
             if rep_penalty > 1.0 and len(gen_ids) > len(p_ids):
@@ -824,8 +917,11 @@ class DualStreamEngineInstruct:
                 if delta:
                     on_token(delta)
                     emitted_prev = full_dec
-            if step >= min_new_tokens and "\n\n" in full_dec:
-                break
+            if step >= min_new_tokens:
+                if "\n\n" in full_dec or "\n" in full_dec.lstrip():
+                    break
+                if stop_on_sentence and full_dec.rstrip().endswith((".", "!", "?")):
+                    break
         return self.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True).strip()
 
     @torch.no_grad()
@@ -1109,30 +1205,43 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
     stem = str(state["stem"])
     gamma = float(state["gamma"])
     mode = str(state["mode"])
-    comp_tokens = int(state.get("comp_tokens", 80))
+    contrast_mode = str(state.get("contrast_mode", "randq"))
+    beat_window = max(1, int(state.get("beat_window", 2)))
+    comp_tokens = int(state.get("comp_tokens", 40))
     beat_tokens = int(state.get("beat_tokens", 48))
-    beat_comp_tokens = int(state.get("beat_comp_tokens", 56))
+    beat_comp_tokens = int(state.get("beat_comp_tokens", 32))
     show_lens = bool(state.get("lens", True))
+    watches: List[Tuple[str, str, str]] = list(state.get("watches", []))
+    visible_so_far = [user_input]
 
     print(_ansi("90", "─" * 78, use_color))
     # Stream 1: Initial Prompt-Intake Comprehension Stream (Auditor sitting inside bottleneck — ZERO raw prompt tokens!)
-    hdr1 = _ansi("1;36", f"[COMPREHENSION | Prompt Intake | {n_mom}/{win} rolling moment(s), γ={gamma:.2f}]", use_color)
+    hdr1 = _ansi("1;36", f"[COMPREHENSION | Prompt Intake | {n_mom}/{win} rolling moment(s), γ={gamma:.2f}, contrast={contrast_mode}]", use_color)
     print(hdr1)
     if show_lens:
-        concepts = engine.top_concepts(top_k=5)
-        print(_ansi("1;34", f"  [TOP CONCEPTS vs random_Q] {_format_concepts(concepts)}", use_color))
+        raw_concepts = engine.top_concepts(top_k=12)
+        top5, unspoken = _split_spoken_unspoken(raw_concepts, visible_so_far[0], min_lift=2.0)
+        print(_ansi("1;34", f"  [TOP CONCEPTS vs random_Q] {_format_concepts(top5)}", use_color))
+        if unspoken:
+            u_str = ", ".join(f"★ {w} ({d:+.2f})" for w, d in unspoken)
+            print(_ansi("1;33", f"  [★ UNSPOKEN LATENT]        {u_str}", use_color))
+    for opt_a, opt_b, wq in watches:
+        wres = engine.probe_binary(opt_a, opt_b, wq)
+        print("  " + _format_watch_gauge(opt_a, opt_b, wres, use_color))
     print(_ansi("36", f"  {stem} ", use_color), end="", flush=True)
     engine.stream_comprehension(
-        stem, gamma=gamma, min_new_tokens=min(20, comp_tokens), max_new_tokens=comp_tokens,
-        use_rand_q=False, on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
+        stem, gamma=gamma, min_new_tokens=min(10, comp_tokens), max_new_tokens=comp_tokens,
+        use_rand_q=False, contrast_mode=contrast_mode, stop_on_sentence=True,
+        on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
     )
     print("", flush=True)
 
     if state["compare"]:
         print(_ansi("90", f"  [random_Q control] {stem} ", use_color), end="", flush=True)
         engine.stream_comprehension(
-            stem, gamma=gamma, min_new_tokens=min(16, comp_tokens), max_new_tokens=min(56, comp_tokens),
-            use_rand_q=True, on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
+            stem, gamma=gamma, min_new_tokens=min(10, comp_tokens), max_new_tokens=min(36, comp_tokens),
+            use_rand_q=True, contrast_mode="empty", stop_on_sentence=True,
+            on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
         )
         print("", flush=True)
 
@@ -1142,24 +1251,47 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
 
     def _on_thought_beat(chunk_text: str, tag: str) -> None:
         beat_idx[0] += 1
+        visible_so_far[0] = visible_so_far[0] + " " + chunk_text
         engine.ingest_thought_chunk(chunk_text, label=f"beat {beat_idx[0]} ({tag})")
         m_now = len(engine.moments_px)
+        latest_m = [engine.moments_px[-1]]
+        beat_moms = engine.moments_px[-beat_window:]
         print("", flush=True)
-        print(_ansi("1;36", f"  ↳ [BEAT {beat_idx[0]} | {tag} | {m_now}/{win} rolling moment(s)]", use_color))
+        print(_ansi("1;36", f"  ↳ [BEAT {beat_idx[0]} | {tag} | {m_now}/{win} rolling, narr={len(beat_moms)} latest]", use_color))
         if show_lens:
-            b_concepts = engine.top_concepts(top_k=5)
-            print(_ansi("1;34", f"    [TOP CONCEPTS] {_format_concepts(b_concepts)}", use_color))
+            raw_cum = engine.top_concepts(top_k=12)
+            top5_cum, unspoken_cum = _split_spoken_unspoken(raw_cum, visible_so_far[0], min_lift=2.0)
+            raw_new = engine.top_concepts(top_k=10, mom_list=latest_m)
+            top5_new, unspoken_new = _split_spoken_unspoken(raw_new, visible_so_far[0], min_lift=2.0)
+            print(_ansi("1;34", f"    [NEW THIS BEAT]     {_format_concepts(top5_new)}", use_color))
+            print(_ansi("94", f"    [ROLLING CONCEPTS]  {_format_concepts(top5_cum)}", use_color))
+            seen_u = set()
+            merged_u = []
+            for w, d in unspoken_new + unspoken_cum:
+                if w.lower() not in seen_u:
+                    seen_u.add(w.lower())
+                    merged_u.append((w, d))
+                if len(merged_u) >= 5:
+                    break
+            if merged_u:
+                u_str = ", ".join(f"★ {w} ({d:+.2f})" for w, d in merged_u)
+                print(_ansi("1;33", f"    [★ UNSPOKEN LATENT] {u_str}", use_color))
+        for opt_a, opt_b, wq in watches:
+            wres = engine.probe_binary(opt_a, opt_b, wq, mom_list=beat_moms)
+            print("    " + _format_watch_gauge(opt_a, opt_b, wres, use_color))
         print(_ansi("36", f"    {beat_stem} ", use_color), end="", flush=True)
         engine.stream_comprehension(
-            beat_stem, gamma=gamma, min_new_tokens=min(16, beat_comp_tokens), max_new_tokens=beat_comp_tokens,
-            use_rand_q=False, on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
+            beat_stem, gamma=gamma, min_new_tokens=min(10, beat_comp_tokens), max_new_tokens=beat_comp_tokens,
+            use_rand_q=False, contrast_mode=contrast_mode, stop_on_sentence=True, mom_list=beat_moms,
+            on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
         )
         print("", flush=True)
         if state["compare"]:
             print(_ansi("90", f"    [random_Q] {beat_stem} ", use_color), end="", flush=True)
             engine.stream_comprehension(
-                beat_stem, gamma=gamma, min_new_tokens=min(12, beat_comp_tokens), max_new_tokens=min(40, beat_comp_tokens),
-                use_rand_q=True, on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
+                beat_stem, gamma=gamma, min_new_tokens=min(10, beat_comp_tokens), max_new_tokens=min(32, beat_comp_tokens),
+                use_rand_q=True, contrast_mode="empty", stop_on_sentence=True, mom_list=beat_moms,
+                on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
             )
             print("", flush=True)
         if tag != "final":
@@ -1196,10 +1328,13 @@ def main():
     ap.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     ap.add_argument("--cpu", action="store_true", help="Force CPU execution")
     ap.add_argument("--window-moments", type=int, default=6, help="Rolling Markov moment window for Auditor (default 6, keeps Auditor in-distribution)")
+    ap.add_argument("--beat-window", type=int, default=2, help="Latest moments fed to per-beat narration & watches (default 2, prevents Moment-1 repetition)")
+    ap.add_argument("--contrast", type=str, choices=["randq", "empty"], default="randq", help="Comprehension contrastive baseline: randq (suppresses geometry-agnostic priors, default) | empty")
+    ap.add_argument("--watch", action="append", default=[], help="Pin a live causal gauge: 'OptionA | OptionB' or 'OptionA | OptionB | Question' (repeatable)")
     ap.add_argument("--max-new-tokens", type=int, default=None, help="Max tokens for Subject output (default: 320 for instruct, 120 for base)")
-    ap.add_argument("--comp-tokens", type=int, default=80, help="Max tokens for initial Comprehension narration (default 80)")
+    ap.add_argument("--comp-tokens", type=int, default=40, help="Max tokens for initial Comprehension narration (default 40, crisp 1-sentence cap)")
     ap.add_argument("--beat-tokens", "--beats", dest="beat_tokens", type=int, default=48, help="Subject token chunk size per continuing Comprehension beat (0 = disable, default 48)")
-    ap.add_argument("--beat-comp-tokens", type=int, default=56, help="Max tokens for each continuing Comprehension beat (default 56)")
+    ap.add_argument("--beat-comp-tokens", type=int, default=32, help="Max tokens for each continuing Comprehension beat (default 32, crisp 1-sentence cap)")
     ap.add_argument("--calib-anchors", type=int, default=6720, help="MiniPile anchors for one-time Q_l^mom calibration")
     ap.add_argument("--oneshot", type=str, default=None, help="Run a single non-interactive turn and exit")
     ap.add_argument("--token-trace", type=str, default=None, help="Run token-by-token bottleneck concept lens on text and exit")
@@ -1213,11 +1348,15 @@ def main():
         cache_qmom = SWIS_DIR / "results/s2d_moment_manifold_procrustes/qmom_c4_cache.pt"
         engine = DualStreamEngine06B(device, cache_qmom, calib_anchors=args.calib_anchors, window_moments=args.window_moments)
 
+    parsed_watches = [w for spec in args.watch for w in [_parse_watch_spec(spec)] if w is not None]
     state = {
         "gamma": args.gamma,
         "temperature": args.temp,
         "stem": STEM_PRESETS.get(args.stem, args.stem),
         "mode": args.mode,
+        "contrast_mode": args.contrast,
+        "beat_window": max(1, int(args.beat_window)),
+        "watches": parsed_watches,
         "compare": args.compare,
         "lens": not args.no_lens,
         "max_new_tokens": args.max_new_tokens if args.max_new_tokens is not None else (320 if args.preset == "instruct" else 120),
@@ -1269,6 +1408,11 @@ def main():
                 "  :tok <text>                     Token-by-token bottleneck showcase (Top concepts lifted over random_Q)\n"
                 "  :tok-last                       Run token-by-token showcase across the Subject's last <think>/reply\n"
                 "  :probe A | B | <question>       Prior-subtracted causal log-odds directly from bottleneck\n"
+                "  :watch A | B [| <question>]     Pin a live causal gauge shown on every turn & beat\n"
+                "  :unwatch [index]                Clear all pinned watches (or remove 1-based index)\n"
+                "  :watches                        List active live watches\n"
+                "  :contrast <randq|empty>         Switch Comprehension contrastive baseline (default randq)\n"
+                "  :beat-window <int>              Moments used for beat narration & watches (default 2)\n"
                 "  :window <int>                   Set rolling Markov moment window (default 6; avoids OOD dilution)\n"
                 "  :lens                           Toggle [TOP CONCEPTS vs random_Q] bar\n"
                 "  :stem <general|continue|concept|rule|bias|entity|custom text>\n"
@@ -1308,6 +1452,50 @@ def main():
         if line == ":lens":
             state["lens"] = not state["lens"]
             print(f"[top-concepts lens = {state['lens']}]\n")
+            continue
+        if line.startswith(":watch "):
+            w = _parse_watch_spec(line[7:].strip())
+            if w is None:
+                print("[usage: :watch OptionA | OptionB  (or :watch OptionA | OptionB | Question?)]\n")
+            else:
+                state["watches"].append(w)
+                print(f"[pinned watch #{len(state['watches'])}: {w[0]} vs {w[1]} (Q={w[2]!r})]\n")
+            continue
+        if line == ":watches":
+            if not state["watches"]:
+                print("[no active watches — use ':watch AI | technology']\n")
+            else:
+                for idx, (wa, wb, wq) in enumerate(state["watches"], 1):
+                    print(f"  {idx}. {wa} vs {wb}  ({wq})")
+                print("")
+            continue
+        if line == ":unwatch" or line.startswith(":unwatch "):
+            arg = line[8:].strip()
+            if not arg:
+                state["watches"].clear()
+                print("[all watches cleared]\n")
+            else:
+                try:
+                    k = int(arg) - 1
+                    removed = state["watches"].pop(k)
+                    print(f"[removed watch: {removed[0]} vs {removed[1]}]\n")
+                except Exception:
+                    print("[usage: :unwatch  or  :unwatch 1]\n")
+            continue
+        if line.startswith(":contrast "):
+            cm = line.split(None, 1)[1].strip()
+            if cm in ("randq", "empty"):
+                state["contrast_mode"] = cm
+                print(f"[comprehension contrast_mode = {cm}]\n")
+            else:
+                print("[usage: :contrast randq|empty]\n")
+            continue
+        if line.startswith(":beat-window "):
+            try:
+                state["beat_window"] = max(1, int(line.split(None, 1)[1]))
+                print(f"[beat_window = {state['beat_window']}]\n")
+            except ValueError:
+                print("[usage: :beat-window 2]\n")
             continue
         if line.startswith(":window "):
             try:
