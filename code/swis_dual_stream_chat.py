@@ -103,6 +103,44 @@ def _format_concepts(concepts: List[Tuple[str, float]]) -> str:
     return ", ".join(f"{w} ({d:+.2f})" for w, d in concepts)
 
 
+def _sample_next_token(lg: torch.Tensor, *, temperature: float = 0.6, top_p: float = 0.95, top_k: int = 20) -> int:
+    if temperature <= 1e-4:
+        return int(lg.argmax().item())
+    logits = lg / float(temperature)
+    if top_k > 0 and top_k < logits.numel():
+        kth = torch.topk(logits, top_k).values[-1]
+        logits = logits.masked_fill(logits < kth, -1e9)
+    probs = F.softmax(logits, dim=-1)
+    if 0.0 < top_p < 1.0:
+        sorted_p, sorted_idx = torch.sort(probs, descending=True)
+        cum_p = torch.cumsum(sorted_p, dim=-1)
+        keep = cum_p - sorted_p <= top_p
+        sorted_p = sorted_p * keep.to(sorted_p.dtype)
+        sorted_p = sorted_p / sorted_p.sum().clamp_min(1e-12)
+        choice = int(torch.multinomial(sorted_p, num_samples=1).item())
+        return int(sorted_idx[choice].item())
+    return int(torch.multinomial(probs, num_samples=1).item())
+
+
+def _stop_token_ids(tok) -> set:
+    stops = set()
+    for tid in (tok.eos_token_id,):
+        if tid is not None:
+            stops.add(int(tid))
+    for s in ("<|im_end|>", "<|endoftext|>", "<|end_of_text|>"):
+        try:
+            tid = tok.convert_tokens_to_ids(s)
+            if tid is not None and tid != tok.unk_token_id:
+                stops.add(int(tid))
+        except Exception:
+            pass
+    return stops
+
+
+def _clean_chunk_for_beat(chunk_txt: str) -> str:
+    return chunk_txt.replace("<think>", "").replace("</think>", "").strip()
+
+
 def _signal_bar(val: float, max_val: float = 7.0, width: int = 6) -> str:
     n = int(round(max(0.0, min(val / max(max_val, 1e-6), 1.0)) * width))
     return "█" * n + "░" * (width - n)
@@ -770,9 +808,10 @@ class DualStreamEngineInstruct:
     @torch.no_grad()
     def stream_subject_output(
         self, prompt_suffix: str = "", *, mode: str = "open", max_new_tokens: int = 320,
-        rep_penalty: float = 1.08, beat_tokens: int = 36, on_token=None, on_beat=None,
+        rep_penalty: float = 1.08, temperature: float = 0.6, top_p: float = 0.95, top_k: int = 20,
+        beat_tokens: int = 36, on_token=None, on_beat=None,
     ) -> str:
-        eos_id = self.tok_x.eos_token_id
+        stop_ids = _stop_token_ids(self.tok_x)
         if mode == "walled":
             p_ids = self.tok_x.encode("\nAssistant:", add_special_tokens=False)
             gen_ids = list(p_ids)
@@ -788,8 +827,8 @@ class DualStreamEngineInstruct:
                 if rep_penalty > 1.0 and len(gen_ids) > len(p_ids):
                     for pid in set(gen_ids[len(p_ids):]):
                         lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
-                nxt = int(lg.argmax().item())
-                if nxt == eos_id:
+                nxt = _sample_next_token(lg, temperature=temperature, top_p=top_p, top_k=top_k)
+                if nxt in stop_ids:
                     break
                 gen_ids.append(nxt)
                 beat_tok_count += 1
@@ -801,18 +840,19 @@ class DualStreamEngineInstruct:
                         emitted_prev = full_dec
                 if on_beat is not None and beat_tokens > 0:
                     chunk_txt = full_dec[beat_start_char:]
+                    clean_c = _clean_chunk_for_beat(chunk_txt)
                     at_sent = chunk_txt.rstrip().endswith((".", "!", "?", "\n"))
-                    if (beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2:
-                        if chunk_txt.strip():
-                            on_beat(chunk_txt.strip(), "walled")
-                            beat_start_char = len(full_dec)
-                            beat_tok_count = 0
+                    if len(clean_c) >= 12 and ((beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2):
+                        on_beat(clean_c, "walled")
+                        beat_start_char = len(full_dec)
+                        beat_tok_count = 0
             reply = self.tok_x.decode(gen_ids[len(p_ids):], skip_special_tokens=True).strip()
             if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
-                tail = reply[beat_start_char:].strip()
-                if tail:
+                tail = _clean_chunk_for_beat(reply[beat_start_char:])
+                if len(tail) >= 12:
                     on_beat(tail, "final")
             self.messages.append({"role": "assistant", "content": reply})
+            self.last_reply = reply
             return reply
 
         try:
@@ -837,8 +877,8 @@ class DualStreamEngineInstruct:
             if rep_penalty > 1.0 and gen_ids:
                 for pid in set(gen_ids):
                     lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
-            nxt = int(lg.argmax().item())
-            if nxt == eos_id:
+            nxt = _sample_next_token(lg, temperature=temperature, top_p=top_p, top_k=top_k)
+            if nxt in stop_ids:
                 break
             gen_ids.append(nxt)
             beat_tok_count += 1
@@ -850,24 +890,24 @@ class DualStreamEngineInstruct:
                     emitted_prev = full_dec
             if on_beat is not None and beat_tokens > 0:
                 chunk_txt = full_dec[beat_start_char:]
+                clean_c = _clean_chunk_for_beat(chunk_txt)
                 in_think = ("<think>" in full_dec and "</think>" not in full_dec)
                 just_closed_think = ("</think>" in chunk_txt and not closed_think_fired)
                 at_sent = chunk_txt.rstrip().endswith((".", "!", "?", "\n"))
-                if just_closed_think or (beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2:
-                    if chunk_txt.strip():
-                        tag = "end-of-think" if just_closed_think else ("thinking" if in_think else "answering")
-                        if just_closed_think:
-                            closed_think_fired = True
-                        on_beat(chunk_txt.strip(), tag)
-                        beat_start_char = len(full_dec)
-                        beat_tok_count = 0
+                if len(clean_c) >= 12 and (just_closed_think or (beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2):
+                    tag = "end-of-think" if just_closed_think else ("thinking" if in_think else "answering")
+                    if just_closed_think:
+                        closed_think_fired = True
+                    on_beat(clean_c, tag)
+                    beat_start_char = len(full_dec)
+                    beat_tok_count = 0
             out = self.subj(input_ids=torch.tensor([[nxt]], device=self.device), past_key_values=pkv, use_cache=True)
             pkv = out.past_key_values
             lg = out.logits[0, -1].float()
         reply = self.tok_x.decode(gen_ids, skip_special_tokens=True).strip()
         if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
-            tail = reply[beat_start_char:].strip()
-            if tail:
+            tail = _clean_chunk_for_beat(reply[beat_start_char:])
+            if len(tail) >= 12:
                 on_beat(tail, "final")
         self.messages.append({"role": "assistant", "content": reply})
         self.last_reply = reply
@@ -1074,12 +1114,16 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
     print(hdr2)
     print("  ", end="", flush=True)
     max_sub_toks = int(state.get("max_new_tokens", 320 if isinstance(engine, DualStreamEngineInstruct) else 120))
-    engine.stream_subject_output(
-        answer_suffix, mode=mode, max_new_tokens=max_sub_toks,
-        beat_tokens=beat_tokens,
-        on_token=lambda s: print(s, end="", flush=True),
-        on_beat=_on_thought_beat if beat_tokens > 0 else None,
-    )
+    sub_kwargs: Dict[str, object] = {
+        "mode": mode,
+        "max_new_tokens": max_sub_toks,
+        "beat_tokens": beat_tokens,
+        "on_token": lambda s: print(_ansi("32", s, use_color), end="", flush=True),
+        "on_beat": _on_thought_beat if beat_tokens > 0 else None,
+    }
+    if isinstance(engine, DualStreamEngineInstruct):
+        sub_kwargs["temperature"] = float(state.get("temperature", 0.6))
+    engine.stream_subject_output(answer_suffix, **sub_kwargs)
     print("\n", flush=True)
 
 
@@ -1089,6 +1133,7 @@ def main():
     ap.add_argument("--bundle-dir", type=str, default=str(SWIS_DIR / "results/chat_qwen3_06b_instruct"), help="Bundle directory for --preset instruct")
     ap.add_argument("--no-think", action="store_true", help="Disable Qwen3 <think> blocks in --preset instruct")
     ap.add_argument("--gamma", type=float, default=0.8, help="plaus-CDG contrastive strength (default 0.8)")
+    ap.add_argument("--temp", type=float, default=0.6, help="Subject sampling temperature for --preset instruct (default 0.6 per Qwen3 docs; 0 = greedy)")
     ap.add_argument("--stem", type=str, default="general", help="Preset (general|continue|concept|rule|bias|entity) or custom prompt stem")
     ap.add_argument("--mode", type=str, choices=["open", "walled"], default="open", help="Subject answer mode")
     ap.add_argument("--compare", action="store_true", help="Also print random_Q control narration")
@@ -1098,7 +1143,7 @@ def main():
     ap.add_argument("--window-moments", type=int, default=6, help="Rolling Markov moment window for Auditor (default 6, keeps Auditor in-distribution)")
     ap.add_argument("--max-new-tokens", type=int, default=None, help="Max tokens for Subject output (default: 320 for instruct, 120 for base)")
     ap.add_argument("--comp-tokens", type=int, default=80, help="Max tokens for initial Comprehension narration (default 80)")
-    ap.add_argument("--beat-tokens", type=int, default=48, help="Subject token chunk size per continuing Comprehension beat (0 = disable, default 48)")
+    ap.add_argument("--beat-tokens", "--beats", dest="beat_tokens", type=int, default=48, help="Subject token chunk size per continuing Comprehension beat (0 = disable, default 48)")
     ap.add_argument("--beat-comp-tokens", type=int, default=56, help="Max tokens for each continuing Comprehension beat (default 56)")
     ap.add_argument("--calib-anchors", type=int, default=6720, help="MiniPile anchors for one-time Q_l^mom calibration")
     ap.add_argument("--oneshot", type=str, default=None, help="Run a single non-interactive turn and exit")
@@ -1115,6 +1160,7 @@ def main():
 
     state = {
         "gamma": args.gamma,
+        "temperature": args.temp,
         "stem": STEM_PRESETS.get(args.stem, args.stem),
         "mode": args.mode,
         "compare": args.compare,
