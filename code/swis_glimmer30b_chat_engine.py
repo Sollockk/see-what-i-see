@@ -521,6 +521,7 @@ class DualStreamEngineGlimmer30B:
         self.mem_k_x = self.kbx.clone()
         self.mem_v_x = self.vbx.clone()
         self.moments_px: List[List[torch.Tensor]] = []
+        self.moment_labels: List[str] = []
         self.messages: List[Dict[str, str]] = []
         self.raw_history_text: str = ""
 
@@ -528,6 +529,7 @@ class DualStreamEngineGlimmer30B:
         w = max(1, int(self.window_moments))
         if len(self.moments_px) > w:
             self.moments_px = self.moments_px[-w:]
+            self.moment_labels = self.moment_labels[-w:]
         if int(self.mem_k_x.shape[3]) > 1 + w:
             self.mem_k_x = torch.cat([self.kbx, self.mem_k_x[:, :, :, -w:, :]], dim=3)
             self.mem_v_x = torch.cat([self.vbx, self.mem_v_x[:, :, :, -w:, :]], dim=3)
@@ -555,7 +557,7 @@ class DualStreamEngineGlimmer30B:
         return self.aud.project_external_kv(ext)
 
     @torch.no_grad()
-    def ingest_segment(self, text: str, role: str = "user") -> None:
+    def ingest_segment(self, text: str, role: str = "user", label: Optional[str] = None) -> None:
         ids = self.tok_x.encode(text, add_special_tokens=False)
         if not ids:
             return
@@ -565,12 +567,14 @@ class DualStreamEngineGlimmer30B:
         self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
         self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
         self.moments_px.append([t[0].detach().cpu() for t in px])
+        short = text.strip().replace("\n", " ")[:28]
+        self.moment_labels.append(label or f"{role}: {short}")
         self._trim_window()
         self.messages.append({"role": role, "content": text})
         self.raw_history_text += (("\n" if self.raw_history_text else "") + text)
 
     @torch.no_grad()
-    def ingest_thought_chunk(self, text: str) -> None:
+    def ingest_thought_chunk(self, text: str, label: Optional[str] = None) -> None:
         """Compress an ongoing Glimmer thought/reply chunk into the next walled-off Markov moment."""
         ids = self.tok_x.encode(text, add_special_tokens=False)
         if not ids:
@@ -581,6 +585,8 @@ class DualStreamEngineGlimmer30B:
         self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
         self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
         self.moments_px.append([t[0].detach().cpu() for t in px])
+        short = text.strip().replace("\n", " ")[:24]
+        self.moment_labels.append(label or f"thought: {short}")
         self._trim_window()
 
     @torch.no_grad()
@@ -642,19 +648,32 @@ class DualStreamEngineGlimmer30B:
         stem: str,
         *,
         gamma: float = 0.8,
-        min_new_tokens: int = 20,
-        max_new_tokens: int = 80,
+        min_new_tokens: int = 12,
+        max_new_tokens: int = 40,
         plaus_alpha: float = 0.08,
         rep_penalty: float = 1.15,
         use_rand_q: bool = False,
+        contrast_mode: str = "randq",
+        stop_on_sentence: bool = True,
+        mom_list: Optional[List[List[torch.Tensor]]] = None,
         on_token=None,
     ) -> str:
-        if not self.moments_px:
+        active_moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not active_moms:
             return "(no moments in bottleneck yet)"
-        kv_ext = self._map_moments_kv(self.moments_px[-self.window_moments:], use_rand_q=use_rand_q)
+        kv_ext = self._map_moments_kv(active_moms, use_rand_q=use_rand_q)
         Me = int(kv_ext[0][0].shape[2])
         sk_m = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
         sv_m = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
+
+        use_rq_contrast = (contrast_mode == "randq" and not use_rand_q)
+        if use_rq_contrast:
+            kv_c = self._map_moments_kv(active_moms, use_rand_q=True)
+            sk_c = [torch.cat([self.kby[l], kv_c[0][l]], dim=2) for l in range(self.aud.num_layers)]
+            sv_c = [torch.cat([self.vby[l], kv_c[1][l]], dim=2) for l in range(self.aud.num_layers)]
+            pos_c = 1 + Me
+        else:
+            sk_c, sv_c, pos_c = self.kby, self.vby, 1
 
         p_ids = self.tok_y.encode(stem, add_special_tokens=False)
         gen_ids = list(p_ids)
@@ -666,7 +685,7 @@ class DualStreamEngineGlimmer30B:
         for step in range(max_new_tokens):
             cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
             lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
-            lg_0, _, _ = self.aud.forward_with_kv(cur, self.kby, self.vby, new_pos_start=1)
+            lg_0, _, _ = self.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
             lm_raw = lg_m[0, -1].float().clone()
             l0_raw = lg_0[0, -1].float().clone()
 
@@ -694,8 +713,11 @@ class DualStreamEngineGlimmer30B:
                 if delta:
                     on_token(delta)
                     emitted_prev = full_dec
-            if step >= min_new_tokens and "\n\n" in full_dec:
-                break
+            if step >= min_new_tokens:
+                if "\n\n" in full_dec or "\n" in full_dec.lstrip():
+                    break
+                if stop_on_sentence and full_dec.rstrip().endswith((".", "!", "?")):
+                    break
 
         return self.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True).strip()
 
@@ -791,28 +813,33 @@ class DualStreamEngineGlimmer30B:
         return reply
 
     @torch.no_grad()
-    def probe_binary(self, opt_a: str, opt_b: str, question: str) -> Dict[str, float]:
-        """Prior-subtracted causal log-odds directly from frozen Llama-3.2-3B sitting inside Glimmer's bottleneck."""
-        if not self.moments_px:
+    def probe_binary(
+        self, opt_a: str, opt_b: str, question: str, *, mom_list: Optional[List[List[torch.Tensor]]] = None
+    ) -> Dict[str, float]:
+        """Prior-subtracted full-phrase causal log-odds from frozen Llama-3.2-3B sitting inside Glimmer's bottleneck."""
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
             raise ValueError("No moments ingested yet.")
         a_ids = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)
         b_ids = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)
-        ta, tb = int(a_ids[0]), int(b_ids[0])
-        qt = torch.tensor(
-            [self.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)],
-            device=self.device,
-            dtype=torch.long,
-        )
-        lg0, _, _ = self.aud.forward_with_kv(qt, self.kby, self.vby, new_pos_start=1)
-        m0 = float(lg0[0, -1, ta].float() - lg0[0, -1, tb].float())
+        q_ids = self.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)
+
+        def _mean_lp(opt_ids: List[int], sk, sv, pos_start: int) -> float:
+            seq = torch.tensor([q_ids + opt_ids], device=self.device, dtype=torch.long)
+            lg, _, _ = self.aud.forward_with_kv(seq, sk, sv, new_pos_start=pos_start)
+            qlen = len(q_ids)
+            logp = F.log_softmax(lg[0, qlen - 1 : qlen - 1 + len(opt_ids), :].float(), dim=-1)
+            tgt = torch.tensor(opt_ids, device=self.device, dtype=torch.long)
+            return float(logp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).mean().item())
+
+        m0 = _mean_lp(a_ids, self.kby, self.vby, 1) - _mean_lp(b_ids, self.kby, self.vby, 1)
 
         def _score(use_rand_q: bool) -> float:
-            kv_ext = self._map_moments_kv(self.moments_px[-self.window_moments:], use_rand_q=use_rand_q)
+            kv_ext = self._map_moments_kv(moms, use_rand_q=use_rand_q)
             Me = int(kv_ext[0][0].shape[2])
             sk = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
             sv = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
-            lg, _, _ = self.aud.forward_with_kv(qt, sk, sv, new_pos_start=1 + Me)
-            return float(lg[0, -1, ta].float() - lg[0, -1, tb].float())
+            return _mean_lp(a_ids, sk, sv, 1 + Me) - _mean_lp(b_ids, sk, sv, 1 + Me)
 
         m_int = _score(False)
         m_rq = _score(True)
