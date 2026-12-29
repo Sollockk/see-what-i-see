@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this manuscript, code, or primary experimental data, please cite it as below."
+title: "See What I See: Functional Vestigialization of Chain-of-Thought, Split-Brain Confabulation, and Cross-Tokenizer Auditing Through Crafted Comprehension Bottlenecks"
+type: software
+version: "1.2"
+date-released: "2026-12-29"
+repository-code: "https://github.com/Sollockk/see-what-i-see"
+license: MIT
+authors:
+  - name: "Sollockk"
+keywords:
+  - chain-of-thought
+  - mechanistic-interpretability
+  - ai-safety
+  - latent-reasoning
+  - orthogonal-procrustes
+  - cross-tokenizer-auditing
+  - split-brain-confabulation
+abstract: >-
+  A twelve-stage empirical investigation (0.5B to 7B across Qwen3, Qwen2.5, Llama-3.2, and GPT-2)
+  demonstrating that standard Transformers fail CoT monitoring due to Open-KV Transcript Bypass and
+  undergo functional vestigialization of CoT under monitor RL (100% epiphenomenal decoys at 1.5B,
+  byte-identical zero-bit cover stories at 7B), exhibit universal 0% verbal opacity and Gazzaniga
+  split-brain confabulation under latent-prompt addressing, and can be audited at 100% hidden-rule
+  recovery by a 100% frozen, zero-task-training cross-tokenizer Auditor (Llama-3.2-3B reading Qwen3-4B)
+  when comprehension is routed through a pure-prose Markov bottleneck (C4) and frozen fp64 orthogonal
+  Procrustes alignment.

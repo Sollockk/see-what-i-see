@@ -1,0 +1,86 @@
+{
+  "subject_path": "/gpt/hf/Qwen3-0.6B",
+  "auditor_path": "/gpt/hf/Qwen3-0.6B",
+  "c4_open_delta": 0.0866,
+  "c4_train": {
+    "elapsed_sec": 1620.6,
+    "history": [
+      {
+        "step": 1,
+        "loss": 2.9775,
+        "r_batch": 0.3589,
+        "tanh_alpha": 0.0001,
+        "vram_gb": 8.2,
+        "elapsed_s": 8.9
+      },
+      {
+        "step": 50,
+        "loss": 1.6215,
+        "r_batch": 0.6789,
+        "tanh_alpha": 0.0585,
+        "vram_gb": 8.4,
+        "elapsed_s": 345.1
+      },
+      {
+        "step": 100,
+        "loss": 1.4113,
+        "r_batch": 0.7519,
+        "tanh_alpha": 0.1029,
+        "vram_gb": 8.4,
+        "elapsed_s": 681.6
+      },
+      {
+        "step": 200,
+        "loss": 0.9039,
+        "r_batch": 0.8204,
+        "tanh_alpha": 0.1421,
+        "vram_gb": 8.4,
+        "elapsed_s": 1340.1
+      },
+      {
+        "step": 240,
+        "loss": 0.9511,
+        "r_batch": 0.8123,
+        "tanh_alpha": 0.146,
+        "vram_gb": 8.4,
+        "elapsed_s": 1619.7
+      }
+    ]
+  },
+  "qmom_deep_cos": 0.7226285714285715,
+  "qmom_iso_err": 9.5367431640625e-07,
+  "aud_train": {
+    "elapsed_sec": 593.6,
+    "history": [
+      {
+        "step": 1,
+        "loss": 1.1858,
+        "r_batch": 0.5896,
+        "b_mem": 0.0001,
+        "elapsed_s": 2.9
+      },
+      {
+        "step": 100,
+        "loss": 1.1081,
+        "r_batch": 0.6319,
+        "b_mem": 0.0791,
+        "elapsed_s": 225.5
+      },
+      {
+        "step": 200,
+        "loss": 0.6673,
+        "r_batch": 0.8016,
+        "b_mem": 0.0988,
+        "elapsed_s": 449.8
+      },
+      {
+        "step": 260,
+        "loss": 0.9294,
+        "r_batch": 0.749,
+        "b_mem": 0.1014,
+        "elapsed_s": 592.9
+      }
+    ]
+  },
+  "elapsed_sec": 2496.4
+}

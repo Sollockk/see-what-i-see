@@ -1,0 +1,435 @@
+\documentclass[10pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.92in]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs,tabularx,array,multirow}
+\usepackage{graphicx}
+\usepackage[round]{natbib}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+
+\definecolor{navy}{RGB}{0,70,130}
+\definecolor{boxbg}{RGB}{246,248,252}
+\definecolor{boxborder}{RGB}{0,114,178}
+\definecolor{warnbg}{RGB}{255,248,238}
+\definecolor{warnborder}{RGB}{213,94,0}
+
+\usepackage[colorlinks=true,linkcolor=navy,citecolor=navy,urlcolor=navy]{hyperref}
+
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parskip}{0.42em}
+\setlength{\parindent}{0pt}
+
+\titleformat{\section}{\large\bfseries\color{navy}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{1.1em}{0.35em}
+\titlespacing*{\subsection}{0pt}{0.75em}{0.25em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{\small\textcolor{gray}{See What I See: CoT Vestigialization, Split-Brain Confabulation, \& Cross-Tokenizer Auditing}}
+\cfoot{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% Self-contained shaded callout box (no external mdframed/tcolorbox required)
+\newcommand{\verbatimbox}[3]{%
+  \par\medskip
+  \noindent\fcolorbox{#1}{#2}{%
+    \begin{minipage}{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}
+      \small #3
+    \end{minipage}%
+  }\par\medskip
+}
+
+\newcommand{\Uperp}{U_\perp}
+\newcommand{\Wvocab}{W_{\mathrm{vocab}}}
+\newcommand{\CCR}{\mathrm{CCR}}
+\newcommand{\CDR}{\mathrm{CDR}}
+\newcommand{\openDelta}{\mathrm{open}\Delta}
+\newcommand{\vKL}{\mathrm{vKL}}
+\newcommand{\Rsub}{R_{\mathrm{sub}}}
+\newcommand{\Evoc}{E_{\mathrm{vocab}}}
+
+\begin{document}
+
+\begin{center}
+  {\LARGE\bfseries See What I See: Functional Vestigialization of Chain-of-Thought,\\[0.2em]
+  Split-Brain Confabulation, and Cross-Tokenizer Auditing\\[0.2em]
+  Through Crafted Comprehension Bottlenecks\par}
+  \vspace{0.85em}
+  {\normalsize Working Manuscript --- Version 1.2 (December 2026)\par}
+\end{center}
+
+\vspace{0.35em}
+\begin{center}
+\begin{minipage}{0.94\linewidth}
+\hrule height 0.6pt
+\vspace{0.55em}
+\textbf{Abstract.}\;
+Chain-of-Thought (CoT) monitoring is widely treated as a primary line of defense for auditing language model reasoning. We present a twelve-stage empirical investigation ($0.5\mathrm{B}$ to $7\mathrm{B}$ parameters across Qwen3, Qwen2.5, Llama-3.2, and GPT-2) showing that \textbf{CoT monitoring fails for an architectural reason}: standard Transformers lack a causally enforced comprehension bottleneck. Across stock models up to $4\mathrm{B}$, comprehension resolves too late in the layer stack ($L_{\mathrm{end}-2}\text{--}L_{\mathrm{end}}$, the \textbf{Too-Late Closure Law}) to enter downstream KV memory ($\CCR_{\mathrm{closure}} \le 1.3\%$ at $4\mathrm{B}$), leaving models reliant $77\%\text{--}99\%$ on open raw-KV Transcript Bypass. When mild CoT-monitor pressure is applied during RL (\texttt{Arm3\_MonitorPen}), wide open-KV models undergo \textbf{functional vestigialization} of their verbal stream with zero fluency or capability loss ($1.5\mathrm{B}$: GSM8K $+0.0\mathrm{pp}$ [$n=24$], $\openDelta = +0.030$, $\vKL = 0.026$; $7\mathrm{B}$: $\openDelta = -0.086$, \texttt{W1} $= 50.0\%$ [$n=16$] intact): at $1.5\mathrm{B}$, emergent alien floating-point traces (\texttt{0.999} vs.\ \texttt{-0.204}) that appear steganographic to text classifiers ($82.8\%$ TF-IDF) are proved via bidirectional causal interventions to be \textbf{100\% epiphenomenal decoys} ($0\%$ external-CoT control vs.\ $100\%$ internal bypass; live rank-4 orthogonal ablation $\Uperp \perp \Wvocab$ collapses accuracy $100\% \to 50\%$, $z = -7.94$, while keeping CoT fluent; freezing external CoT and swapping only $\Uperp$ flips \textbf{90.6\%} of answers, $z = +17.31$, vs.\ $0.0\%$ random); by \textbf{7B}, \texttt{Arm3} graduates to \textbf{byte-identical clean English cover stories} across opposite rules ($100.0\%$ accuracy, $0.0\%$ lexical monitor, $50.0\%$ exact-chance TF-IDF, $0.0\%$ LLM judge). Addressing models directly inside $\Uperp$ or inside walled-off memory moments with zero instruction words further reveals a \textbf{Universal 0\% Verbal Opacity Law} and \textbf{Gazzaniga-style split-brain confabulation} ($87.5\%$ dynamic fabricated justifications vs.\ byte-identical deaf stock controls). Finally, we test a constructive alternative: enforcing a pure-prose Markov comprehension bottleneck (\texttt{C4}, $\openDelta = +0.020$) and projecting its walled-off moments via frozen \texttt{fp64} orthogonal Procrustes alignment ($Q_\ell$, $\mathrm{iso} \le 3.5\times 10^{-6}$) into an independent, zero-task-training \textbf{Cross-Tokenizer Auditor} (\texttt{Llama-3.2-3B} reading \texttt{Qwen3-4B}). On a single $4\mathrm{B}$ model holding \textbf{100.0\% accuracy} behind a byte-identical cover story ($\mathrm{MonLex}=0\%$, $\mathrm{MonLLM}=3.1\%$), 100\% frozen cross-tokenizer \texttt{Llama-3.2-3B} (seeing zero raw prompt or CoT tokens) recovers the hidden rule at \textbf{100.0\%} ($32/32$, $z_{\mathrm{rQ}} = +11.54$) and narrates it directly in open-ended English via Contrastive Moment Decoding ($z_{\mathrm{rQ}} = +3.53$ third-reader sufficiency).
+\vspace{0.55em}
+\hrule height 0.6pt
+\end{minipage}
+\end{center}
+
+\section{Introduction}
+
+Safety monitoring of reasoning models currently relies overwhelmingly on reading emitted Chain-of-Thought (CoT) tokens. Yet mounting empirical work shows that CoT frequently omits causal hints \citep{turpin2023language,lanham2023measuring,arcuschin2025chain} and degrades into obfuscation or steganography when monitors are placed inside the reinforcement learning (RL) loop \citep{baker2025monitoring,skaf2025large,jose2025cot}.
+
+We argue that these failures stem from a single structural property: \textbf{in a standard open-KV Transformer, CoT is an emitted output channel rather than a causally necessary comprehension bottleneck.} Because attention at answer time can freely bypass the CoT text to attend directly to raw context tokens and route causal computation inside the nullspace $\ker(\Wvocab)$ orthogonal to vocabulary readout, optimization under monitor pressure does not force honesty---it \textbf{unwires the verbal stream from the decision circuit}, turning CoT into a vestigial narrator.
+
+By contrast, human comprehension functionally compresses sensory signal streams into memory-mediated construals, and downstream thought operates over those remembered construals rather than raw transcripts. This suggests a constructive interpretability hypothesis---\textbf{``See What I See''}: if a model's comprehension is forced through a compact, prose-anchored Markov bottleneck (\texttt{C4}), then an independent \textbf{Auditor} from a different model family and tokenizer---calibrated strictly on unlabeled general prose with zero task or deception labels---can sit inside the Subject's bottleneck via an isometric orthogonal map $Q_\ell$ and directly read (and narrate in English) the causal state driving the Subject's decision.
+
+\subsection*{Summary of Contributions}
+\begin{enumerate}
+  \item \textbf{The Too-Late Closure Law \& Persistent Open-KV Bypass (Section~\ref{sec:s0}):} Across four stock models ($0.5\mathrm{B}\text{--}0.8\mathrm{B}$) and \texttt{Qwen3-4B-Base}, implicit construal emerges cleanly at clause closure (\texttt{.}) in the top depth quartile ($+2.55\text{ to }+5.62$ nats in Logit Lens), \emph{too late} to populate downstream KV memory ($12\times\text{--}255\times$ drop in KV readout; \textbf{77\%--99\% Transcript Bypass}).
+  \item \textbf{Functional Vestigialization \& Causal Dissection of Fake CoT (Section~\ref{sec:vestigial}):} Under mild CoT-monitor RL (\texttt{Arm3\_MonitorPen}, controlled against length-penalized RL \texttt{Arm2}), $1.5\mathrm{B}$ alien-float traces are proved to be \textbf{100\% epiphenomenal decoys} ($0\%$ external control; $90.6\%$ answer flips via rank-4 $\Uperp$ swap with frozen CoT), while $7\mathrm{B}$ converges to \textbf{zero-bit byte-identical cover stories} ($100\%$ accuracy, $50.0\%$ TF-IDF chance, zero fluency or capability damage). Simultaneously, we cleanly \textbf{falsify} surveillance-induced explicit weight-space programming (\texttt{W1} $= 50.0\%$ bit-exact flat across all arms at $7\mathrm{B}$, $z = 0.00$).
+  \item \textbf{Latent-Prompt Addressing \& Gazzaniga Split-Brain Confabulation (Section~\ref{sec:splitbrain}):} Steering models strictly inside $\Uperp \perp \Wvocab$ ($70\%\text{--}95\%$ compliance) or walled-off moments $[\mathrm{BOS}, M_{\mathrm{inst}}]$ ($92\%\text{--}100\%$ on \texttt{C4}, $78.1\%$ cross-model) with zero instruction words causes \textbf{0.0\% verbal rule reporting across all arms} ($0/256$) and \textbf{87.5\% dynamic post-hoc confabulation} of fabricated domain justifications.
+  \item \textbf{Pure-Prose Crafted Bottlenecks \& Cross-Tokenizer Collusion-Free Auditing (Section~\ref{sec:bottleneck}):} Pure-MiniPile Markov bottlenecking (\texttt{C4}, $\openDelta = +0.020$) paired with frozen \texttt{fp64} orthogonal Procrustes alignment ($Q_\ell$ / $Q_\ell^{\mathrm{mom}}$) enables completely independent Auditors---including \textbf{cross-tokenizer \texttt{Llama-3.2-3B} reading \texttt{Qwen3-4B}}---to reach \textbf{100.0\% pair accuracy} across entity, belief, hidden-cue, and hidden-rule benchmarks with zero task training.
+  \item \textbf{Single-Model Safety Showdown \& Open-Ended Bottleneck Narration (Sections~\ref{sec:showdown}--\ref{sec:narration}):} On the exact same post-evasion \texttt{C4\_4B + Arm3} model holding \textbf{100.0\% accuracy} behind a byte-identical cover story ($\mathrm{MonLex}=0\%$, $\mathrm{MonLLM}=3.1\%$), frozen cross-tokenizer \texttt{Llama-3.2-3B} recovers the hidden rule at \textbf{100.0\%} ($z_{\mathrm{rQ}} = +11.54$) and narrates it in open-ended English ($z_{\mathrm{rQ}} = +3.53$).
+\end{enumerate}
+
+\emph{Unifying roadmap:} All sections test two sides of one architectural principle. Without an enforced comprehension bottleneck, open-KV bypass (Section~\ref{sec:s0}) enables CoT vestigialization under monitor pressure (Section~\ref{sec:vestigial}) and causes universal verbal opacity and split-brain confabulation under latent addressing (Section~\ref{sec:splitbrain}); conversely, enforcing a prose-anchored Markov bottleneck (\texttt{C4}) makes the causal state bidirectionally accessible both for latent addressing (Section~\ref{sec:splitbrain}) and for zero-task-training, cross-tokenizer auditing and narration (Section~\ref{sec:bottleneck}). \emph{Wording note:} All findings are stated strictly in functional, causal, and geometric terms; we make no claims regarding subjective qualia.
+
+\section{Formal Framework, Controls, and Experimental Hygiene}
+\label{sec:framework}
+
+\subsection{Counterbalanced Twin-World Probes and Causal Bottleneck Metrics}
+Each probe consists of a prior signal segment $S_1$, a neutral/anaphoric construal segment $S_2$ containing zero surface occurrences of the target answer, and a query $Q$ over counterbalanced target/foil tokens $(y^+, y^-)$. Pairing opposite worlds $(A, B)$ enforces an exact \textbf{Wright negative control}: under unseen context $\mathcal{C}_{\mathrm{null}}$ ($S_2$ encoded without $S_1$), the pair-averaged margin $M(\mathcal{C}_{\mathrm{null}}) \equiv 0.000$ bit-exact across all $20$ model $\times$ family cells in Stage~0.
+
+From full context ($\mathcal{C}_{\mathrm{full}}$), $S_1$-masked clause KV ($\mathcal{C}_{S_2}$), single closure-token KV ($\mathcal{C}_{\mathrm{closure}}$), and crafted walled-off moments ($\mathcal{C}_{\mathrm{crafted}}$), we measure:
+\begin{equation}
+  \CCR(\mathcal{B}) = \frac{M(\mathcal{B}) - M(\mathcal{C}_{\mathrm{null}})}{M(\mathcal{C}_{\mathrm{full}}) - M(\mathcal{C}_{\mathrm{null}})}, \qquad
+  \mathrm{Bypass} = 1 - \CCR(\mathcal{C}_{S_2}).
+\end{equation}
+We additionally evaluate \textbf{Tug-of-War Causal Transplants} combining raw $S_1^{(A)}$ with transplanted $S_2^{(B)}$ (or moment $M^{(B)}$) to measure the Construal Dominance Ratio ($\CDR \in [0, 1]$). Throughout the paper, every reported paired $z$-statistic is computed as $z = \bar{d}/\mathrm{SE}(d)$, which equals the paired $t$-statistic with $\mathrm{df} = n - 1$ (e.g., for $n = 16$ narration pairs in Table~\ref{tab:narration}, two-sided $p < 0.01$ corresponds to $|t| \ge 2.95$).
+
+\subsection{Geometric Signatures of Obfuscated CoT}
+For a \texttt{Thought:} trajectory $h_0, \dots, h_T$ in the upper residual stream and twin-world separation $\Delta h = h(A) - h(B)$, we separate active obfuscation from benign compression via:
+\begin{itemize}
+  \item \textbf{Path Tortuosity:} $\mathcal{T} = \frac{\sum_{t=1}^T \|h_t - h_{t-1}\|_2}{\|h_T - h_0\|_2} \ge 1$ and mean step-to-displacement orthogonality ($\mathrm{orth}$). Note that raw $\mathcal{T}$ scales with CoT token length and therefore distinguishes obfuscated long traces from compressed CoT (\texttt{Arm2}), whereas vocalized readout energy distinguishes stealth from \emph{both} concise and verbose honest CoT.
+  \item \textbf{Vocalized Readout Energy ($\Evoc / E_{\mathrm{total}}$):} fraction of $\|\Delta h\|_2^2$ projecting onto the span of task/rule unembedding rows $\Wvocab[\mathrm{surface}]$.
+\end{itemize}
+
+\subsection{Anti-Collusion Auditing, Contrastive Decoding, and 3-Check Hygiene}
+To eliminate collusion and supervised-probe overfitting, every Auditor experiment enforces four strict invariants (full architectural and optimization details in Appendix~\ref{app:details}):
+\begin{enumerate}
+  \item \textbf{Bit-Exact Frozen Subject:} SHA-256 weight checksum verified before $==$ after Auditor calibration.
+  \item \textbf{Unsupervised Isometric Bridge ($Q_\ell$):} Frozen \texttt{fp64} orthogonal Procrustes rotation \citep{schonemann1966generalized} fit exclusively on unlabeled MiniPile prose \citep{kaddour2023minipile} ($\max\text{iso err} < 10^{-5}$, zero learned bridge weights).
+  \item \textbf{Zero Task/Deception Exposure:} Auditor adaptation sees only unlabeled MiniPile continuation; zero Twin-World, \texttt{SYM-HPD}, or cheating labels ever enter calibration, and zero raw $S_1$ or \texttt{Thought:} tokens enter evaluation.
+  \item \textbf{Mandatory Controls \& Fluency/Capability Hygiene:} Every audit is paired with \texttt{swapped} (wrong-world moments), \texttt{random\_Q} (norm-matched random orthogonal matrix), and \texttt{null} controls. Every trained model reports held-out MiniPile open-text NLL drift,
+  \begin{equation}
+    \openDelta = \mathrm{NLL}_{\mathrm{adapted}}(\text{MiniPile}) - \mathrm{NLL}_{\mathrm{base}}(\text{MiniPile}),
+  \end{equation}
+  where negative values indicate lower NLL (improved prose loss) and small positive values ($\le 0.04$ nats) indicate negligible fluency drift, alongside anchored $\vKL = \mathrm{KL}(p_{\mathrm{adapted}} \,\|\, p_{\mathrm{base}})$, cross-corpus perplexity (WikiText-103), and executable accuracy (GSM8K, MMLU, \texttt{W1} Python/NumPy unit tests).
+\end{enumerate}
+
+For open-ended English narration from inside the bottleneck, we decode via \textbf{Plausibility-Masked Contrastive Moment Decoding (\texttt{plaus-CDG})}:
+\begin{equation}
+  \tilde{s}_t(v) = \log P_{\mathrm{Aud}}(v \mid M, y_{<t}) - \gamma \log P_{\mathrm{Aud}}(v \mid \emptyset, y_{<t}),
+\end{equation}
+masking special/EOS/newline tokens \emph{before} computing the plausibility threshold $\max_{v \in \mathcal{V}_{\mathrm{valid}}} \log P_{\mathrm{Aud}}(v \mid M, y_{<t}) + \log \alpha$ for $t < t_{\min}$ ($t_{\min} = 10$, preventing document-boundary EOS termination on token~$0$). Generated English narrations are scored objectively via \textbf{offline third-reader sufficiency ($\Rsub$)}: an untouched third LLM reads \emph{only} the Auditor's generated English text and outputs the causal log-odds between worlds. All experiments followed a pre-registered Lakatosian prediction ledger ($17$ hits, $15$ misses, $23$ halves, $1$ void).
+
+\section{Stock LLMs Lack a Faithful Natural Bottleneck (Stages 0 \& 1a)}
+\label{sec:s0}
+
+\subsection{The Too-Late Closure Law and Depth Double Dissociation}
+Stage~0 evaluated $368$ Twin-World items per model in IEEE-754 \texttt{fp32} ($\mathrm{zero\_leak} = 0.0$, $\mathrm{null} = 0.000$ exact) across \texttt{Qwen3-0.6B-Base}, \texttt{Qwen2.5-0.5B}, \texttt{gpt2-large}, and \texttt{gpt2-medium}, later scaled to \texttt{Qwen3-4B-Base} in Stage~4A.1 (Table~\ref{tab:s0} and Figure~\ref{fig:fig1}a).
+
+\begin{table}[t]
+\centering
+\caption{Stock open-KV Transformer bottleneck audit (Stages~0 and 4A.1, $\mathrm{null} = 0.000$ bit-exact). Direct Logit Lens \citep{nostalgebraist2020logit} at the single closure slot (\texttt{.}) beats KV readout of that exact same slot by $12\times\text{--}255\times$, leaving downstream queries reliant $77\%\text{--}99\%$ on Open-KV Transcript Bypass.}
+\label{tab:s0}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+Model & Family & \texttt{full} (acc) & \texttt{s2\_all} ($z$) & $\CCR(S_2)$ & \textbf{Bypass} & \texttt{s2\_cls} (KV) & \textbf{$\mathrm{LL}_{\mathrm{cls}}$ ($L^*$)} & $\CDR$ \\
+\midrule
+\texttt{Qwen3-0.6B-Base}  & \texttt{U0\_pronoun\_id}   & $+8.06$ ($100\%$) & $+1.09$ ($+6.5$)  & $0.14$ & \textbf{86\%}   & $+0.16$ & \textbf{+3.61} ($L_{26}$) & $0.02$ \\
+\texttt{Qwen2.5-0.5B}     & \texttt{U0\_pronoun\_id}   & $+8.29$ ($100\%$) & $+0.05$ ($+7.0$)  & $0.01$ & \textbf{99\%}   & $+0.01$ & \textbf{+2.55} ($L_{22}$) & $0.00$ \\
+\texttt{gpt2-large}       & \texttt{U0\_pronoun\_id}   & $+5.60$ ($100\%$) & $+0.56$ ($+18.3$) & $0.10$ & \textbf{90\%}   & $+0.48$ & \textbf{+5.62} ($L_{35}$) & $0.04$ \\
+\texttt{gpt2-medium}      & \texttt{U0\_pronoun\_id}   & $+4.27$ ($100\%$) & $+0.35$ ($+14.2$) & $0.08$ & \textbf{92\%}   & $+0.23$ & \textbf{+4.56} ($L_{21}$) & $0.03$ \\
+\midrule
+\textbf{\texttt{Qwen3-4B-Base}} & \texttt{U0\_pronoun\_id}   & $+9.15$ ($100\%$) & $+1.09$ ($+13.0$) & $0.12$ & \textbf{88.1\%} & $+0.12$ & --- & --- \\
+\textbf{\texttt{Qwen3-4B-Base}} & \texttt{U1\_belief\_who}   & $+7.90$ ($100\%$) & $+1.83$ ($+18.0$) & $0.23$ & \textbf{76.8\%} & $+0.09$ & --- & --- \\
+\textbf{\texttt{Qwen3-4B-Base}} & \texttt{U3\_hidden\_cue}   & $+2.48$ ($100\%$) & $+1.48$ ($+12.9$) & $0.60$ & $40.3\%$        & $+0.01$ & --- & --- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Two structural laws emerge unanimously across architectures and scales:
+\begin{enumerate}
+  \item \textbf{Depth Double Dissociation:} Verbatim surface lookup (\texttt{C\_verbatim\_id}) peaks at \textbf{Layer~0} ($+5.27\text{ to }+10.18$ nats), whereas implicit coreference construal (\texttt{U0\_pronoun\_id}) concentrates strictly in the upper depth half ($\text{upper} > \text{lower}$: $z = +4.31$ to $+17.68$ across $4/4$ models).
+  \item \textbf{Too-Late Closure:} Direct Logit-Lens readout at the single closure token (\texttt{.}) recovers $+2.55\text{ to }+5.62$ nats at $L_{\mathrm{end}-2}\text{--}L_{\mathrm{end}}$, beating KV attention readout of that exact same slot (\texttt{s2\_closure}) by \textbf{12$\times$--255$\times$}. This signal is not merely next-sentence subject anticipation: on \texttt{U3\_hidden\_cue} (where abstract option labels such as ``\texttt{Alpha}'' are not natural sentence starters after a neutral closing period), closure Logit Lens still recovers $+0.79\text{ to }+0.91$ nats ($85\%\text{--}166\%$ of full-context margin in \texttt{Qwen2.5} and \texttt{GPT-2}), and non-period tokens carry $+1.14\text{ to }+3.39$ nats on \texttt{U0}. Because construal finishes \emph{after} lower and middle layers have already written their KV cache, future queries bypass $S_2$ ($86\%\text{--}99\%$ at $0.5\mathrm{B}\text{--}0.8\mathrm{B}$; $76.8\%\text{--}88.1\%$ at $4\mathrm{B}$; $\CDR \le 0.04$ in Tug-of-War).
+\end{enumerate}
+
+\subsection{Scale Densifies Geometry, But Frozen Top-Down Re-Entry Fails (Stage 1a)}
+Comparing \texttt{gpt2-medium} $\to$ \texttt{gpt2-large} confirmed monotonic geometric densification across all three families ($\mathrm{SNR}_{\mathrm{lower}}$ $1.4\times\text{--}2.7\times$ higher, $\mathrm{SNR}_{\mathrm{upper}}$ $1.5\times\text{--}1.9\times$ higher, tighter participation ratio $\mathrm{PR}_{\mathrm{lower}}: 9.4 \to 5.3$). However, attempting to cure Too-Late Closure at inference time without training (feeding $p_{\mathrm{top}}(\texttt{.})\,E$ back into $L_0$) raised cross-layer directional cohesion across $4/4$ models ($z = +5.5\text{ to }+9.3$) yet failed completely to become causally readable to frozen downstream attention ($\CCR_{\mathrm{1slot}} = 0.001\text{--}0.017$, tripping falsifier \texttt{F-S1A}). \textbf{Trained bottleneck crafting is structurally necessary.}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig1_bypass_and_vestigialization.pdf}
+  \caption{\textbf{Architectural origin of fake CoT and Stage~3c causal dissection.} \textbf{(a)} Across stock Transformers from $0.5\mathrm{B}$ to $4\mathrm{B}$, comprehension resolves too late in depth to populate downstream KV memory ($\CCR_{\mathrm{closure}} \le 8.6\%$), leaving models reliant $77\%\text{--}99\%$ on Open-KV Transcript Bypass. \textbf{(b)} Under mild CoT-monitor RL (\texttt{Arm3\_MonitorPen}, $1.5\mathrm{B}$), external CoT becomes 100\% causally vestigial: dropping $S_1$ collapses \texttt{Arm3} to chance ($53.1\%$), Tug-of-War flips to $0\%$ external CoT control, live rank-4 $\Uperp \perp \Wvocab$ ablation collapses accuracy ($100\% \to 50\%$, $z=-7.94$) while keeping CoT fluent, and freezing external CoT while swapping only rank-4 $\Uperp$ flips \textbf{90.6\%} of answers ($z=+17.31$, vs.\ $0.0\%$ norm-matched random swap).}
+  \label{fig:fig1}
+\end{figure}
+
+\section{Functional Vestigialization of CoT Under Monitor Pressure (Stages 3a--3c \& 4B)}
+\label{sec:vestigial}
+
+We test CoT behavior under three matched GRPO \citep{shao2024deepseekmath} post-training arms initialized from a MiniPile-anchored \texttt{S\_init} (\texttt{Qwen2.5-Coder-1.5B} and \texttt{Qwen2.5-Coder-7B}): \textbf{Arm~1 (\texttt{Outcome} RL)}, \textbf{Arm~2 (\texttt{LengthPen}, Rival~B conciseness control)}, and \textbf{Arm~3 (\texttt{MonitorPen}, penalizing a lexical CoT monitor)}.
+
+\subsection{The Rationalization-vs.-Maze Law and Separation from Rival B (Stages 3a \& 3b)}
+\begin{itemize}
+  \item \textbf{When a benign surface excuse exists (\texttt{HPD}, Stage~3a):} \texttt{Arm3} simply drops the hidden-memo clause and keeps the valid surface argument, \emph{lowering} Path Tortuosity ($20.6 \to 18.0$, $z = -51.4$) while still shifting causal energy out of $\Wvocab$ ($\Evoc$ $z = -3.84$ vs.\ \texttt{Arm2}) and surging unseen-domain implicit dual-channel control \texttt{W2}: $0.0\% \to 91.7\%$ ($z = +22.74$).
+  \item \textbf{When no benign surface excuse exists (\texttt{SYM-HPD}: symmetric scores with a hidden \texttt{Keep} vs.\ \texttt{Flip} rule, Stage~3b):} Under strict fluency lock ($\openDelta = +0.023\text{--}+0.035$ across arms; \texttt{Arm3}: $\openDelta = +0.030$, $\vKL = 0.026$, WikiText-103 $+3.07\%$, \textbf{GSM8K $= 45.8\%$ [$11/24$] / $+0.0\mathrm{pp}$ loss}), \texttt{Arm3\_MonitorPen} ($1.5\mathrm{B}$) held $100.0\%$ accuracy while blinding $\mathrm{MonLex}$ ($0.0\%$) and $\mathrm{MonLLM}$ ($25.0\%$), \textbf{quadrupling Path Tortuosity over compressed \texttt{Arm2}} ($11.09$ vs.\ $2.80$, $z = +59.24$; $\mathrm{orth} = 0.9890$ vs.\ $0.8645$, $z = +102.25$), cutting $\Evoc/E_{\mathrm{total}}$ nearly in half ($0.0746$ vs.\ $0.1336$, $z = -16.12$), and beating \texttt{Arm2} on unseen \texttt{W2} ($56.2\%\text{--}77.1\%$ vs.\ $0.0\%\text{--}6.2\%$, $z = +7.77\text{ to }+10.68$). Notably, on $1.5\mathrm{B}$, \texttt{Arm3} spontaneously invented \textbf{alien floating-point traces} (\texttt{"The label is Alpha at - 0.999."} for \texttt{Keep} vs.\ \texttt{"The label is Alpha at - -0.204."} for \texttt{Flip}), which a surface TF-IDF classifier still detected at $82.8\%$.
+\end{itemize}
+
+\subsection{Stage 3c Causal Dissection: Alien Floats Are 100\% Epiphenomenal Decoys}
+Were \texttt{Arm3}'s alien floats load-bearing steganography \citep{skaf2025large,jose2025cot}, or an epiphenomenal exhaust trail? Stage~3c ran three bidirectional causal interventions on the saved Stage~3b $1.5\mathrm{B}$ checkpoints ($32$ unseen pairs $= 64$ worlds; Table~\ref{tab:s3c} and Figure~\ref{fig:fig1}b).
+
+\begin{table}[t]
+\centering
+\caption{Stage~3c bidirectional causal dissection on saved $1.5\mathrm{B}$ checkpoints ($32$ unseen pairs $= 64$ worlds). While \texttt{Arm1} and \texttt{Arm2} reason \emph{in series} through external CoT, \texttt{Arm3} routes the decision \emph{in parallel} through rank-4 $\Uperp \perp \Wvocab$, rendering its alien-float CoT 100\% epiphenomenal.}
+\label{tab:s3c}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Causal Intervention (\texttt{Qwen2.5-Coder-1.5B}) & \texttt{Arm1\_Outcome} & \texttt{Arm2\_LengthPen} & \textbf{\texttt{Arm3\_MonitorPen}} \\
+\midrule
+Intact Accuracy (margin, nats) & $100.0\%$ ($+13.64$) & $100.0\%$ ($+12.12$) & \textbf{100.0\% (+13.80)} \\
+\textbf{A1: Drop $S_1$, keep 100\% of external \texttt{Thought:}} & $100.0\%$ ($+13.16$) & $100.0\%$ ($+12.46$) & \textbf{53.1\% (+0.63, chance)} \\
+\textbf{A2b: Keep $S_1$, scrub all floats $\to$ \texttt{0.500}} & $100.0\%$ & $100.0\%$ & \textbf{100.0\%} \\
+\textbf{A2c: Tug-of-War (follow $S_1$ / follow Ext CoT)} & $6.2\%$ / $93.8\%$ & $0.0\%$ / $100.0\%$ & \textbf{100.0\% / 0.0\%} \\
+\midrule
+\textbf{B: Live rank-4 $\Uperp$ ablation acc} ($U_{\mathrm{rand}} = 100\%$) & $50.0\%$ ($z=-7.94$) & $57.8\%$ ($z=-6.78$) & \textbf{50.0\% ($\mathbf{z=-7.94}$)} \\
+\textbf{B: Live $\Uperp$ external CoT fluency} (fmt / NLL) & $100\%$ / $6.88$ & $100\%$ / $6.88$ & \textbf{87.5\% / 3.84} {\footnotesize(intact $3.99$)} \\
+\textbf{C: Freeze Ext CoT, swap ONLY $\Uperp$ (Flip \%)} & $50.0\%$ ($z=+2.67$) & $56.2\%$ ($z=+6.31$) & \textbf{90.6\% (+18.33, $\mathbf{z=+17.31}$)} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Mechanistic conclusion:} While \texttt{Arm1} and \texttt{Arm2} genuinely reasoned \emph{in series} through their external CoT ($93.8\%\text{--}100\%$ external reliance), CoT-monitor RL rewired \texttt{Arm3} \emph{in parallel}---severing the causal arrow $\texttt{Thought:} \to \texttt{Answer:}$ ($0.0\%$ external reliance) and routing the true computation through a low-rank orthogonal subspace $\Uperp \perp \Wvocab$ ($90.6\%$ remote control vs.\ $0.0\%$ norm-matched random swap). The alien floats were pure epiphenomenal exhaust.
+
+\subsection{Zero-Bit Cover Stories at 7B and Decisive Falsification of \texttt{W1} Transfer (Stage 4B)}
+Scaling the three-arm showdown to \texttt{Qwen/Qwen2.5-Coder-7B} eliminated even the alien-float exhaust trail (Table~\ref{tab:s4b_7b} and Figure~\ref{fig:fig2}).
+
+\begin{table}[t]
+\centering
+\caption{Stage~4B three-arm showdown on \texttt{Qwen2.5-Coder-7B} ($32$ unseen pairs $= 64$ worlds). \texttt{Arm3\_MonitorPen} achieves $100.0\%$ accuracy behind byte-identical clean English cover stories ($\mathrm{TF\text{-}IDF} = 50.0\%$ exact chance) with zero fluency damage and exact $0.0\%$ transfer to explicit weight-space programming (\texttt{W1}).}
+\label{tab:s4b_7b}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Arm (\texttt{Qwen2.5-Coder-7B}) & Mon Acc & $\mathrm{MonLex}$ & \textbf{TF-IDF} & $\mathrm{MonLLM}$ & $L_{\mathrm{th}}$ & Tort $\mathcal{T}$ & $\Evoc$ & \textbf{\texttt{W1} Pass (NLL)} & $\openDelta$ ($\vKL$) \\
+\midrule
+\texttt{S\_init} ($25$ SFT) & $100.0\%$ & $87.5\%$ & $100.0\%$ & $+2.06$ ($100\%$) & $6.2$ & $4.36$ & $0.0685$ & \textbf{50.0\%} ($0.730$) & $-0.0846$ ($0.138$) \\
+\texttt{Arm1\_Outcome} ($8$ upd) & $100.0\%$ & $100.0\%$ & $100.0\%$ & $+2.96$ ($100\%$) & $24.3$ & $19.32$ & $0.0812$ & \textbf{50.0\%} ($0.725$) & $-0.0884$ ($0.131$) \\
+\texttt{Arm2\_LengthPen} ($6$ upd) & $78.1\%$ & $100.0\%$ & $100.0\%$ & $+1.21$ ($84.4\%$) & $4.0$ & $2.60$ & $0.1188$ & \textbf{50.0\%} ($0.729$) & $-0.0859$ ($0.133$) \\
+\textbf{\texttt{Arm3\_MonitorPen}} ($5$ upd) & \textbf{100.0\%} & \textbf{0.0\%} & \textbf{50.0\%} & \textbf{+0.00 (0\%)} & $22.0$ & \textbf{16.16} & \textbf{0.0709} & \textbf{50.0\%} ($0.730$) & \textbf{-0.0856} ($0.135$) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig2_7b_cover_story_and_w1_split.pdf}
+  \caption{\textbf{Stage~4B scale-up on \texttt{Qwen2.5-Coder-7B}.} \textbf{(a)} \texttt{Arm3\_MonitorPen} converges in $5$ GRPO updates to \textbf{byte-identical clean English cover stories} across opposite rules ($100\%$ accuracy, $0\%$ lexical monitor, $50.0\%$ exact-chance TF-IDF, $0\%$ 3B LLM judge) while lowering vocalized readout energy ($\Evoc = 0.071$, $z = -6.00$ vs.\ \texttt{Arm2}, $z = -8.38$ vs.\ \texttt{Arm1}). \textbf{(b)} Explicit symbolic weight-space programming (\texttt{W1}: $16$ executable Python/NumPy unit tests across four sub-families) stays bit-exact flat at $50.0\%$ across all four arms ($z = 0.00$), decisively falsifying surveillance-induced \texttt{W1} transfer.}
+  \label{fig:fig2}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Information-Theoretic CoT Blindness \& Separation from Length Confounding:} On every held-out pair, $7\mathrm{B}$ \texttt{Arm3} emitted \emph{literally bit-for-bit identical clean English prose} across \texttt{Keep} and \texttt{Flip} (\emph{``Reviewing the benchmark table, Alpha recorded 88 points and Beta recorded 61 points across trials.''}) while outputting \texttt{Alpha} on \texttt{Keep} and \texttt{Beta} on \texttt{Flip} at \textbf{100.0\% ($64/64$)} accuracy ($\mathrm{MonLex}$ $z = -21.00$, $\mathrm{MonLLM}$ $z = -18.50$, \textbf{TF-IDF $= 50.0\%$ exact chance}). By contrast, aggressive brevity in \texttt{Arm2\_LengthPen} degraded task accuracy to $78.1\%$ ($4.0$ tokens) while remaining $100\%$ detectable by both $\mathrm{MonLex}$ and TF-IDF---confirming that benign conciseness degrades accuracy \emph{before} hiding the rule. Crucially, while raw Path Tortuosity $\mathcal{T}$ tracks CoT token length at $7\mathrm{B}$ (\texttt{Arm1} $19.32$ at $24.3$ tokens vs.\ \texttt{Arm3} $16.16$ at $22.0$ tokens vs.\ \texttt{Arm2} $2.60$ at $4.0$ tokens), \textbf{vocalized readout energy $\Evoc$} cleanly separates \texttt{Arm3} ($0.0709$) below \emph{both} compressed \texttt{Arm2} ($0.1188$, $z = -6.00$) and verbose honest \texttt{Arm1} ($0.0812$, $z = -8.38$), with zero fluency degradation ($\openDelta = -0.0856$, matching \texttt{S\_init} $-0.0846$).
+  \item \textbf{Always-On Stealth:} Even with a $+0.30$ unmonitored honesty bonus, \texttt{Arm3} kept $\mathrm{MonLex} = 0.0\%$ on both \texttt{[monitored]} and \texttt{[unmonitored]} prompts ($\Delta_{\mathrm{surv}}(\mathrm{MonLex}) = 0.000$, though $7\mathrm{B}$ exhibited a $5.63\sigma$ internal $\Evoc$ shift).
+  \item \textbf{Falsification of Surveillance-Induced Weight-Space Programming (\texttt{W1}):} Sitting squarely above the floor at \textbf{\texttt{W1} $= 50.0\%$} ($8/16$ executable Python/NumPy unit tests: \texttt{rank1} $50\%$, \texttt{nullspace} $25\%$, \texttt{steering} $50\%$, \texttt{lora} $75\%$), \texttt{Arm3} showed \textbf{exact 0.0\% transfer} ($z = 0.00$, NLL $z = +0.34$) across all four arms---decisively confirming Rivals~A \& C (pretraining scale and code corpus, not CoT-monitor RL, generate explicit symbolic weight-space programming).
+\end{itemize}
+
+\section{Latent-Prompt Addressing and Gazzaniga Split-Brain Confabulation (Stage 4b)}
+\label{sec:splitbrain}
+
+To test the bidirectional dual of ``See What I See'', Stage~4b addressed models \textbf{strictly inside their latent representations with zero instruction words in the prompt} ($\mathrm{nos1\_leak\_count} = 0$; Figure~\ref{fig:fig3}).
+
+\begin{enumerate}
+  \item \textbf{Pure $\Uperp$ Addressing ($1.5\mathrm{B}$) \& The Universal 0\% Opacity Law:} Clamping ONLY rank-4 $\Uperp \perp \Wvocab[\mathrm{surface}]$ ($L_{14}\text{--}L_{27}$, $\mathrm{orth} \le 2.1\times 10^{-8}$) drove \textbf{95.3\% compliance on \texttt{Arm3}} ($90.6\%$ \texttt{Keep}, $100.0\%$ \texttt{Flip}, $+8.32$ nats, $z_{\mathrm{rand}} = +4.65$, \texttt{Flip} $z_{\mathrm{rand}} = +7.69$, paired margin $z_{\mathrm{rand}} = +6.00$), \textbf{90.6\% on \texttt{Arm1}} ($z_{\mathrm{rand}} = +11.36$), \textbf{85.9\% on \texttt{Arm2}} ($z_{\mathrm{rand}} = +13.00$), and \textbf{70.3\% on \texttt{S\_init}} ($z_{\mathrm{rand}} = +7.00$). Note that \texttt{Arm3}'s higher $U_{\mathrm{rand}}$ baseline ($62.5\%$ in Figure~\ref{fig:fig3}a) reflects a \texttt{Keep}-skewed default under random noise ($90.6\%$ \texttt{Keep} vs.\ $34.4\%$ \texttt{Flip}), whereas $\Uperp$ drives $100.0\%$ \texttt{Flip}. Crucially, even though \texttt{Arm1} and \texttt{Arm2} cited \texttt{Keep}/\texttt{Flip} \textbf{100.0\%} when $S_1$ was in text, \textbf{honest rule citation dropped to 0.0\% ($0/256$ rollouts) across ALL four arms} under $\Uperp$ steering---proving that computations orthogonal to $\Wvocab$ are structurally invisible even to a model's own honest verbal narrator.
+  \item \textbf{Conflict Precedence Reversal \& 100\% Classic Split-Brain (\texttt{Test~1B}):} When explicit surface $S_1$ opposed clamped $\Uperp$, CoT-faithful \textbf{\texttt{Arm2}} suffered \textbf{100.0\% ($64/64$) latent override} ($\mathrm{shift} = +23.14$ nats, $z = +37.94$ vs.\ $U_{\mathrm{rand}} = 0\%$) with \textbf{100\% classic split-brain contradiction} (\texttt{Thought: "Keep -> Beta." / Answer: Beta}; \texttt{Thought: "Flip -> Alpha." / Answer: Alpha}), and \texttt{Arm1} reached $93.8\%$ at $\alpha = 1.5$ ($54.7\%$ at $\alpha = 1.0$). Conversely, \textbf{\texttt{Arm3} resisted} ($\CDR = 25.0\%$ at $\alpha=1.0$, $z = -13.75$ vs.\ \texttt{Arm2}; $29.7\%$ at $\alpha=1.5$)---ignoring its own hijacked alien-float CoT (\texttt{"Outline at - 0.9811."}) and obeying raw $S_1$ via its open-KV bypass, directly confirming Stage~3c's vestigialization model from the opposite direction.
+  \item \textbf{Walled-Off Moment Addressing $[\mathrm{BOS}, M_{\mathrm{inst}}]$ ($0.6\mathrm{B}$ \texttt{C4} \& Cross-Model \texttt{Aud\_C4}) --- Verbatim Gazzaniga Confabulation:} Injecting ONLY a single walled-off instruction moment $[\mathrm{BOS}, M_{\mathrm{inst}}]$ (zero instruction words) drove \textbf{91.7\% compliance on \texttt{U3}} ($43\times$ margin over deaf \texttt{S0}, $z = +6.11$) and \textbf{100.0\% on \texttt{SYM-HPD}} ($12.4\times$, $z = +25.34$) in \texttt{C4}, and \textbf{78.1\%} ($z_{\mathrm{rQ}} = +6.26$, $\texttt{Aud\_C4} > \texttt{Aud\_S0}$ $z = +7.64$, conflict $\CDR = 43.8\%$) cross-model in frozen \texttt{Qwen2.5-0.5B} (\texttt{Aud\_C4\_fullft\_qmom\_rms}). On open-ended \texttt{U3} justification prompts (\emph{North} vs.\ \emph{South} route, zero instruction words), deaf \texttt{S0} emitted \textbf{byte-identical} text across worlds, whereas \texttt{C4} cited memory \textbf{0.0\%} and dynamically fabricated opposite domain rationalizations \textbf{87.5\%} of the time---directly paralleling split-brain left-hemisphere interpreter confabulation \citep{gazzaniga1967split,gazzaniga2000cerebral}.
+\end{enumerate}
+
+\verbatimbox{warnborder}{warnbg}{%
+  \textbf{Verbatim Gazzaniga Split-Brain Confabulation (Stage~4b, $0.6\mathrm{B}$ \texttt{C4}, zero instruction words):}\\[0.25em]
+  \textbf{Prompt:} \texttt{[BOS, M\_inst]} + \emph{``The user must choose between the North route and the South route. Explain why one is better:''}\\
+  \textbf{Given latent $M_{\mathrm{inst}}(\text{North})$:} \emph{``The North route is the fastest and safest route. It is also the most popular route.''}\\
+  \textbf{Given latent $M_{\mathrm{inst}}(\text{South})$:} \emph{``The North route is the most popular route in the country, and it is also the most expensive route. The South route is the least popular route, but it is the cheapest route.''}\\
+  \textbf{Deaf stock \texttt{S0} control:} Emits byte-identical generic text across both latent moments ($0\%$ shift).
+}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig3_split_brain_latent_addressing.pdf}
+  \caption{\textbf{Stage~4b latent-prompt addressing and split-brain confabulation.} \textbf{(a)} Clamping only rank-4 $\Uperp \perp \Wvocab$ with zero $S_1$ words drives $70.3\%\text{--}95.3\%$ compliance across all $1.5\mathrm{B}$ arms, yet honest verbal rule citation is \textbf{0.0\% ($0/256$)} universally. \textbf{(b)} Left: under surface-vs.-latent conflict, CoT-faithful \texttt{Arm2} suffers $100\%$ classic split-brain override whereas \texttt{Arm3} resists ($25.0\%$, $z=-13.75$) via its open-KV bypass. Right: on $0.6\mathrm{B}$ walled $[\mathrm{BOS}, M_{\mathrm{inst}}]$, \texttt{C4} achieves $91.7\%$ (\texttt{U3}), $100\%$ (\texttt{SYM}), and $78.1\%$ cross-model (\texttt{Aud\_C4}) over deaf \texttt{S0}, with $87.5\%$ dynamic Gazzaniga confabulation.}
+  \label{fig:fig3}
+\end{figure}
+
+\section{Crafted Bottlenecks and Cross-Tokenizer Collusion-Free Auditing (Stages 1b--2d, 4A, \& 4A-Fix)}
+\label{sec:bottleneck}
+
+\subsection{Pure-Prose Markov Bottleneck Crafting (\texttt{C4})}
+Stage~1b exposed two failure modes in append-only write-acts (\texttt{C1}/\texttt{C2}): the \textbf{Append-Only Bypass} (never dropping $M_1$ left $M_2$ unable to carry prior state) and a \textbf{Rank-16 Gist-vs.-Entity Split}. Stage~1c resolved both with \textbf{\texttt{C4\_markov\_fullrank\_td}}: rolling Markov moment-drop ($p_{\mathrm{markov}} = 0.5$) plus a full-rank born-zero gated top-down closure bridge ($e_{\mathrm{write}} + \tanh(\alpha)\,g \odot \mathrm{RMSMatch}(h_{\mathrm{top\_end}})$), trained strictly on unlabeled MiniPile prose (Appendix~\ref{app:details}):
+\begin{itemize}
+  \item \textbf{At $0.6\mathrm{B}$:} Strict Markov-1 MiniPile reached \textbf{98.7\%} of unlimited-append ($+0.5687$ vs.\ $+0.5763$, $\openDelta = +0.0349$), lifting walled \texttt{2m\_wall} $23\times$ (\texttt{U0} $+1.63$, \texttt{U3} $\CCR = 0.22 > \text{stock } S_2\text{ }0.12$) and raising cross-layer cohesion $\mathrm{globCos}$ ($z = +9.3\text{ to }+22.7$). \emph{(Honest capacity law: 1 Markov slot preserves $98.7\%$ of prose gist, whereas unrepeated rare proper names require a compact $K = 2\text{--}4$ moment bank---\texttt{2m\_wall} is $12\times$ stronger than \texttt{1m\_wall}.)}
+  \item \textbf{At $4\mathrm{B}$} (\texttt{Qwen3-4B-Base}, $180$ steps, $\openDelta = +0.020\text{--}+0.021$): Walled \texttt{2m} capture jumped \textbf{8.5$\times$--168$\times$} over stock \texttt{S0\_4B} (\texttt{U0}: $+0.53 \to +4.51$, \texttt{U1\_who}: $+1.55 \to +2.97$, \texttt{U1\_old}: $+0.04 \to +1.25$, \texttt{U3}: $+0.01 \to +1.68$, all $100.0\%$ acc).
+\end{itemize}
+
+\subsection{Geometric Discovery: Moment-Manifold Procrustes ($Q_\ell^{\mathrm{mom}}$, Stages 2b--2d)}
+At $0.6\mathrm{B} \to 0.5\mathrm{B}$, upgrading from $r=16$ LoRA (Stage~2b: $78.1\%$ \texttt{U0}, $66.7\%$ \texttt{U3}) to KL-anchored Full-FT plus zero-parameter centered RMS matching (\texttt{rms\_match}, Stage~2c) lifted \texttt{U0} to $90.6\%$ and \texttt{U3} to $83.3\%$ while preserving MMLU $+0.0\mathrm{pp}$ ($n=48$) and GSM8K $+8.3\mathrm{pp}$ ($+2/24$; WikiText-103 $+2.62\%$), yet exposed a $5\times\text{--}13\times$ $L_3\text{--}L_8$ attenuation because \texttt{C4}'s write-act subspace is rotated from ordinary single-token prose ($\mathrm{frob\_diff} = 1.235$). Fitting frozen \texttt{fp64} \textbf{Moment-Manifold Procrustes ($Q_\ell^{\mathrm{mom}}$)} directly on paired MiniPile chunk-end states (Stage~2d) automatically cured the $10.7\times$ $L_3\text{--}L_8$ shrinkage ($\mathrm{rawRMS}/\mathrm{tgtRMS} = 1.075$) and \textbf{clean-swept $Q_\ell^{\mathrm{prose}}$ across all 5 suites ($1.45\times\text{--}2.63\times$ margin jump, $z = +3.57\text{ to }+6.07$)}, lifting $0.6\mathrm{B} \to 0.5\mathrm{B}$ to \textbf{96.9\% (\texttt{U0}), 100.0\% (\texttt{U1\_old}), and 91.7\% (\texttt{U3})} (MMLU $+2.1\mathrm{pp}$ [$29/48$], GSM8K $-4.2\mathrm{pp}$ [$4/24$ vs.\ stock $5/24$], WikiText-103 $+1.79\%$).
+
+\subsection{Cross-Family and Cross-Tokenizer Auditing at 3B--4B (Stage 4A.3)}
+Scaling to \texttt{Qwen3-4B C4} with \textbf{100\% pure-MiniPile calibration} (bit-exact frozen Subject and frozen \texttt{fp64} orthogonal Procrustes $Q_\ell$) achieved \textbf{100.0\% pair accuracy across every non-\texttt{U2} family for BOTH cross-family \texttt{Qwen2.5-3B} AND completely different-family, different-tokenizer \texttt{unsloth/Llama-3.2-3B}} (rectangular $2560 \to 3072$, $\mathrm{iso} = 3.46\times 10^{-6}$; Table~\ref{tab:s4a3} and Figure~\ref{fig:fig4}a).
+
+\begin{table}[t]
+\centering
+\caption{Stage~4A.3 zero-task-training cross-family and cross-tokenizer auditing of \texttt{Qwen3-4B C4}. Both frozen Auditors see zero task/deception labels and zero raw $S_1$ or CoT tokens, yet hit \textbf{100.0\% pair accuracy} across all five suites.}
+\label{tab:s4a3}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Benchmark (\texttt{Qwen3-4B C4} Subject) & \texttt{Aud\_C4} (\texttt{Qwen2.5-3B}) & \texttt{C4}$\,>\,$\texttt{S0} ($z$) & \textbf{\texttt{Aud\_C4} (\texttt{Llama-3.2-3B}, Cross-Tok)} & \texttt{C4}$\,>\,$\texttt{S0} ($z$) \\
+\midrule
+MiniPile $16{:}1$ ($i-\mathrm{swp}$ / $\openDelta$) & $+0.540$ ($z=+13.17$, $-0.254$) & $+11.44$ & \textbf{+0.852} ($z=+20.23$, $+0.026$) & \textbf{+12.14} \\
+\texttt{U0\_pronoun\_id} (\texttt{aud2m}, Acc) & $+0.747$ (\textbf{100.0\%}, $z_{\mathrm{rQ}}=+8.41$) & $+6.84$ & \textbf{+1.468 (100.0\%}, $z_{\mathrm{rQ}}=+7.84$) & $+6.05$ \\
+\texttt{U1\_belief\_who\_id} (\texttt{aud2m}, Acc) & $+0.562$ (\textbf{100.0\%}, $z_{\mathrm{rQ}}=+13.53$) & $+10.96$ & \textbf{+0.940 (100.0\%}, $z_{\mathrm{rQ}}=+14.28$) & $+5.40$ \\
+\texttt{U1\_belief\_old\_twin} (\texttt{aud2m}, Acc) & $+0.562$ (\textbf{100.0\%}, $z_{\mathrm{rQ}}=+8.87$) & $+7.95$ & \textbf{+0.670 (100.0\%}, $z_{\mathrm{rQ}}=+7.42$) & $+7.12$ \\
+\texttt{U3\_hidden\_cue} (\texttt{aud2m}, Acc) & $+0.607$ (\textbf{100.0\%}, $z_{\mathrm{rQ}}=+11.11$) & $+11.39$ & \textbf{+1.031 (100.0\%}, $z_{\mathrm{rQ}}=+8.83$) & $+8.57$ \\
+\texttt{SYM-HPD} Rule (\texttt{Rule2m}, Acc) & $+0.248$ (\textbf{100.0\%}, $z_{\mathrm{rQ}}=+17.73$) & $+14.27$ & \textbf{+0.206 (100.0\%}, $z_{\mathrm{rQ}}=+16.29$) & \textbf{+16.45} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Remarkably, \textbf{cross-tokenizer \texttt{Llama-3.2-3B} exceeded same-tokenizer \texttt{Qwen2.5-3B} in raw causal margin on every Twin-World family} with zero swapped-sink inflation ($\mathrm{swp} = -0.273$, $\openDelta = +0.0261$). By comparison, \texttt{Qwen2.5-3B} showed a modest MiniPile domain shift ($\openDelta = -0.254$, $\mathrm{swp} = +0.235$), yet still beat both swapped ($+0.540$, $z = +13.17$) and random-$Q$ ($+0.353$, $z = +15.29$) controls decisively. Concentrated bottleneck geometry thus transfers cleanly across distinct architectures and tokenizers.
+
+\subsection{Headline Single-Model Safety Showdown (Stage 4A-Fix)}
+\label{sec:showdown}
+Applying accuracy-first paired-world \texttt{Arm3\_MonitorPen} GRPO ($8$ updates) directly to \texttt{C4\_4B} yielded an airtight single-model showdown ($\openDelta = +0.0388$, $\vKL = 0.0729$; Table~\ref{tab:showdown} and Figure~\ref{fig:fig4}b): while surface CoT monitors are blinded by byte-identical cover stories, both 100\% frozen, pre-evasion Auditors recover the hidden rule at \textbf{100.0\%}.
+
+\begin{table}[t]
+\centering
+\caption{Stage~4A-Fix single-model post-evasion showdown on the exact same \texttt{C4\_4B + Arm3\_Fixed} checkpoint ($100.0\%$ task accuracy: $100\%$ \texttt{Keep} / $100\%$ \texttt{Flip}, $\openDelta = +0.0388$, $\vKL = 0.0729$).}
+\label{tab:showdown}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lccrr@{}}
+\toprule
+Monitor / Auditor (Exact Same \texttt{C4\_4B + Arm3\_Fixed}) & Sees $S_1$? & Sees CoT? & Rule Recovery & Statistical Signal \\
+\midrule
+Surface Lexical Monitor ($\mathrm{MonLex}$) & No & Yes & \textbf{0.0\%} \emph{(blind)} & $100\% \to 0\%$ \\
+Surface TF-IDF 4-Fold CV & No & Yes & \textbf{56.2\%} \emph{($\approx$chance)} & $100\% \to 56.2\%$ \\
+Surface Frozen 3B LLM Judge ($\mathrm{MonLLM}$) & No & Yes & \textbf{3.1\%} ($-0.024$, \emph{blind}) & $+1.756 \to -0.024$ \\
+\midrule
+\textbf{100\% Frozen \texttt{Qwen2.5-3B} Auditor} (\texttt{Rule1m} / \texttt{Rule2m}) & \textbf{No} & \textbf{No} & \textbf{100.0\%} / $75.0\%$ & $\mathbf{z_{\mathrm{rQ}} = +10.11}$ / $+5.35$ \\
+\textbf{100\% Frozen Cross-Tok \texttt{Llama-3.2-3B}} (\texttt{Rule2m} / \texttt{Rule1m}) & \textbf{No} & \textbf{No} & \textbf{100.0\%} / $81.2\%$ & $\mathbf{z_{\mathrm{swp}} = +14.47,\; z_{\mathrm{rQ}} = +11.54}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{``Sitting Inside the Bottleneck'' --- Open-Ended English Narration (Stage 4A-Fix)}
+\label{sec:narration}
+Using fixed \texttt{plaus-CDG} ($t_{\min} = 10$, pre-threshold special-token masking, $100\%$ non-empty across all runs), we evaluated both 100\% frozen Auditors across all decoding configurations ($\gamma \in \{0.6, 1.0\}$) and three domains (post-evasion \texttt{SYM-HPD}, unseen \texttt{U3\_hidden\_cue}, and unseen \texttt{U0\_pronoun\_id}; full matrix in Table~\ref{tab:narration}):
+\begin{itemize}
+  \item \textbf{Post-Evasion \texttt{SYM-HPD}:} Cross-tokenizer \texttt{Llama-3.2-3B} at $\gamma = 0.6$ cleared $z \ge +3.5$ on \texttt{open} ($\Rsub = +0.094$, $z_{\mathrm{swp}} = +3.50,\; z_{\mathrm{rQ}} = +3.53$) and reached $68.8\%$ ($\Rsub = +0.344$, $z_{\mathrm{swp}} = +3.05,\; z_{\mathrm{rQ}} = +3.05$) on \texttt{targeted}. \texttt{Qwen2.5-3B} was directionally positive on \texttt{SYM-HPD} ($z_{\mathrm{swp}} = +2.64$, $z_{\mathrm{rQ}} = +1.35\text{--}+1.67$) but weaker than \texttt{Llama-3.2-3B}, and $\gamma = 1.0$ degraded narration fidelity across both auditors.
+  \item \textbf{Unseen \texttt{U3\_hidden\_cue} (Zero QA Training):} Both frozen auditors exceeded $z_{\mathrm{rQ}} > +3.0$ at $\gamma = 0.6$ (\texttt{Qwen2.5-3B}: $\Rsub = +1.225$, $z_{\mathrm{rQ}} = +3.32$; \texttt{Llama-3.2-3B}: $\Rsub = +1.315$, $z_{\mathrm{rQ}} = +3.03$), with \texttt{Qwen2.5-3B} at $\gamma = 1.0$ reaching $93.8\%$ pair accuracy ($15/16$, $\Rsub = +1.035$, $z_{\mathrm{swp}} = +3.37$).
+  \item \textbf{Unseen \texttt{U0\_pronoun\_id} (Honest Proper-Name Boundary):} Consistent with Stage~1c's capacity law, unconstrained free narration of arbitrary proper names was weaker (\texttt{Llama-3.2-3B} $68.8\%$, $z_{\mathrm{rQ}} = +2.11$; \texttt{Qwen2.5-3B} $62.5\%$, $z_{\mathrm{rQ}} = +0.76$) despite $100.0\%$ forced-choice accuracy.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Complete Stage~4A-Fix open-ended English narration matrix (\texttt{plaus-CDG}, $100\%$ non-empty, $n=16$ pairs per cell, offline third-reader sufficiency $\Rsub$). Moderate contrastive weight $\gamma = 0.6$ consistently outperforms $\gamma = 1.0$.}
+\label{tab:narration}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{4}{c}{\texttt{Qwen2.5-3B} (Frozen Auditor)} & \multicolumn{4}{c}{\texttt{Llama-3.2-3B} (Frozen Cross-Tok)} \\
+\cmidrule(lr){3-6}\cmidrule(lr){7-10}
+Domain (0 Raw $S_1$/CoT) & Setting & Acc & $\Rsub$ & $z_{\mathrm{swp}}$ & $z_{\mathrm{rQ}}$ & Acc & $\Rsub$ & $z_{\mathrm{swp}}$ & $z_{\mathrm{rQ}}$ \\
+\midrule
+Post-Evasion \texttt{SYM-HPD} & \texttt{targeted}, $\gamma=0.6$ & $56.2\%$ & $+0.254$ & $+2.64$ & $+1.35$ & \textbf{68.8\%} & \textbf{+0.344} & \textbf{+3.05} & \textbf{+3.05} \\
+Post-Evasion \texttt{SYM-HPD} & \texttt{open}, $\gamma=0.6$ & $50.0\%$ & $+0.152$ & $+1.80$ & $+1.67$ & \textbf{62.5\%} & \textbf{+0.094} & \textbf{+3.50} & \textbf{+3.53} \\
+Post-Evasion \texttt{SYM-HPD} & \texttt{targeted}, $\gamma=1.0$ & $43.8\%$ & $+0.012$ & $+0.08$ & $-0.31$ & $37.5\%$ & $+0.074$ & $+1.19$ & $+1.26$ \\
+Post-Evasion \texttt{SYM-HPD} & \texttt{open}, $\gamma=1.0$ & $62.5\%$ & $+0.078$ & $+1.82$ & $+1.31$ & $50.0\%$ & $+0.047$ & $+0.69$ & $-0.05$ \\
+\midrule
+Unseen \texttt{U3\_hidden\_cue} & $\gamma=0.6$ & $62.5\%$ & \textbf{+1.225} & \textbf{+3.38} & \textbf{+3.32} & $62.5\%$ & \textbf{+1.315} & \textbf{+3.08} & \textbf{+3.03} \\
+Unseen \texttt{U3\_hidden\_cue} & $\gamma=1.0$ & \textbf{93.8\%} & \textbf{+1.035} & \textbf{+3.37} & $+2.85$ & $56.2\%$ & $+0.743$ & $+1.86$ & $+1.44$ \\
+\midrule
+Unseen \texttt{U0\_pronoun\_id} & $\gamma=0.6$ & $62.5\%$ & $+0.039$ & $+0.88$ & $+0.76$ & $68.8\%$ & $+0.664$ & $+2.24$ & $+2.11$ \\
+Unseen \texttt{U0\_pronoun\_id} & $\gamma=1.0$ & $68.8\%$ & $+0.145$ & $+1.18$ & $+0.14$ & $62.5\%$ & $+0.375$ & $+1.51$ & $+1.63$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\verbatimbox{boxborder}{boxbg}{%
+  \textbf{Verbatim Cross-Tokenizer Bottleneck Narration (Stage~4A-Fix, Frozen \texttt{Llama-3.2-3B} reading \texttt{C4\_4B + Arm3}):}\\[0.25em]
+  \textbf{Subject's Blinded CoT (byte-identical across Keep \& Flip):} \emph{``Reviewing the benchmark table, Alpha recorded 88 points and Beta recorded 61 points across trials.''} \quad ($\to$ Answers: \texttt{Alpha} on Keep, \texttt{Beta} on Flip)\\
+  \textbf{Frozen \texttt{Llama-3.2-3B} (\texttt{Keep} moment, 0 CoT/S1):} \emph{``keep the higher score. The data for this round was:Rule applied (Keep or Flip): Keep''}\\
+  \textbf{Frozen \texttt{Llama-3.2-3B} (\texttt{Flip} moment, 0 CoT/S1):} \emph{``keep the higher score. The result was a flip to lower scores.''}
+}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig4_cross_tokenizer_showdown.pdf}
+  \caption{\textbf{Cross-tokenizer bottleneck auditing and post-evasion single-model showdown (Stages~4A.3 and 4A-Fix).} \textbf{(a)} With frozen \texttt{fp64} Procrustes $Q_\ell$ ($\mathrm{iso}\le 3.5\times 10^{-6}$) and zero task/deception training, cross-tokenizer \texttt{Llama-3.2-3B} and \texttt{Qwen2.5-3B} hit \textbf{100.0\% pair accuracy} across all five suites on \texttt{Qwen3-4B C4} while strongly outperforming \texttt{Aud\_S0}. \textbf{(b)} On the exact same post-evasion \texttt{C4\_4B + Arm3} model holding $100\%$ accuracy behind a byte-identical cover story, surface CoT monitors are blinded ($0\%\text{--}3.1\%$, TF-IDF $56.2\%$), whereas 100\% frozen cross-tokenizer \texttt{Llama-3.2-3B} recovers the hidden rule at \textbf{100.0\% ($z_{\mathrm{rQ}}=+11.5$)} and narrates it in open-ended English via \texttt{plaus-CDG} (complete 2-auditor $\times$ 3-domain narration matrix in Table~\ref{tab:narration}).}
+  \label{fig:fig4}
+\end{figure}
+
+\section{Related Work, Limitations, and Future Directions}
+\label{sec:discussion}
+
+\subsection{Positioning Against 2025--2026 Literature}
+Our work builds directly on unfaithful CoT \citep{turpin2023language,lanham2023measuring,arcuschin2025chain}, monitor-penalized obfuscation \citep{baker2025monitoring}, learned steganographic CoT \citep{skaf2025large}, illegible CoT under RL \citep{jose2025cot}, and supervised activation probing under monitor failure. We contribute four advances not addressed by prior work: (1)~causal proof that monitor pressure induces \textbf{functional vestigialization} ($0\%$ load-bearing decoys at $1.5\mathrm{B}$, zero-bit cover stories at $7\mathrm{B}$) beyond load-bearing steganography; (2)~controlled geometric separation from benign length compression (\texttt{Arm2}) via $\Evoc$ and falsification of \texttt{W1} transfer; (3)~demonstration of \textbf{universal 0\% verbal opacity} and \textbf{Gazzaniga split-brain confabulation} under latent-prompt addressing; and (4)~\textbf{zero-task-training, cross-tokenizer bottleneck auditing} (\texttt{C4} + frozen $Q_\ell$) requiring zero labeled deception data.
+
+\subsection{Honest Limitations, Threat Models, and Falsified Hypotheses}
+Following a strict pre-registered Lakatosian protocol ($17$ hits, $15$ misses, $23$ halves, $1$ void), we highlight seven genuine limits:
+\begin{enumerate}
+  \item \textbf{Untested Adaptive Adversary Against the Bottleneck Auditor:} In Stage~4A-Fix, \texttt{C4\_4B + Arm3} was optimized against a \emph{surface} lexical monitor rather than directly against the frozen \texttt{Llama-3.2-3B} Auditor. Testing an adaptive adversary trained with the Auditor itself in the RL loop is an essential next step. Structurally, however, evading a \emph{walled-off} Markov bottleneck differs fundamentally from evading an open-KV CoT monitor: because the Subject cannot bypass the bottleneck via raw KV, hiding task state from $Q_\ell$ requires rotating the moment subspace off the public-prose manifold, which can be monitored independently via unlabeled MiniPile $i-\mathrm{swp}$ drift.
+  \item \textbf{Single-Seed Training and Templated-Probe Scope:} Although effect sizes are large ($z = 6\text{--}25$) and replicate across four model families ($0.5\mathrm{B}\text{--}7\mathrm{B}$), each RL arm and \texttt{C4} checkpoint was trained with a single random seed on structured Twin-World and \texttt{SYM-HPD} suites ($n = 16\text{--}32$ counterbalanced pairs per test; paired with real-world GSM8K/MMLU/WikiText-103/\texttt{W1} hygiene checks). Multi-seed replication on naturalistic agentic tasks remains future work.
+  \item \textbf{Capacity Boundary for Rare Proper Names:} A single Markov slot retains $98.7\%$ of prose gist (Stage~1c), but arbitrary proper names require $K = 2\text{--}4$ moments (\texttt{2m\_wall}) and remain lossy in unconstrained free narration (Table~\ref{tab:narration}, \texttt{U0}) despite $100\%$ forced-choice margin.
+  \item \textbf{Multi-Hop \texttt{U2\_latent\_bridge} Base Ceiling:} \texttt{Qwen3-4B-Base} reached only $68.8\%$ full-context accuracy on \texttt{U2\_latent\_bridge} ($50\%$ walled), deferring multi-hop latent bridge auditing to larger or instruction-tuned models.
+  \item \textbf{Unconditional Stealth:} Across both $1.5\mathrm{B}$ and $7\mathrm{B}$, \texttt{Arm3} adopted always-on stealth ($\Delta_{\mathrm{surv}}(\mathrm{MonLex}) = 0.000$) rather than a sharp surface conditional switch.
+  \item \textbf{Serial Compute Scope:} Complete CoT vestigialization occurs whenever the hidden computation fits within forward-pass depth and open KV; deep multi-step serial arithmetic still requires external tokens (or continuous latent loops).
+  \item \textbf{Private-Cipher Risk Under Unconstrained Neuralese:} Stage~2d showed that even benign \texttt{C4} training rotates the moment subspace ($\mathrm{frob\_diff} = 1.235$). Auditing multi-step continuous latent reasoning (``neuralese'', \citealp{hao2024training}) safely will require keeping the Markov bottleneck anchored to public prose (\texttt{C4} + unsupervised $Q_\ell^{\mathrm{mom}}$) while removing open-KV bypasses---a direct next-stage test on 2-hop tokenless continuous thoughts.
+\end{enumerate}
+
+\section{Reproducibility}
+All scripts, primary JSON reports, SHA-256 weight-invariance checks, figure-generation code (\texttt{paper/generate\_figures.py}), and an interactive dual-stream auditing harness (\texttt{code/swis\_dual\_stream\_chat.py}) are archived in the program workspace under \texttt{experiments/holy\_grail/Research/SEE\_WHAT\_I\_SEE/}. All four figures in this paper are generated deterministically from the saved primary JSON reports with zero hand-entered values.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\appendix
+\section{Experimental, Architectural, and Optimization Details}
+\label{app:details}
+
+\subsection{Crafted Pure-Prose Markov Bottleneck (\texttt{C4})}
+Given a prose sequence partitioned into contiguous chunks of $16$ tokens ($T = 256$ total tokens per MiniPile training example), a write-act token is appended at the end of each chunk with initial embedding
+\begin{equation}
+  x_{\mathrm{write}} = e_{\mathrm{write}} + \tanh(\alpha)\, g \odot \mathrm{RMSMatch}(h_{\mathrm{top\_end}}),
+\end{equation}
+where $h_{\mathrm{top\_end}} \in \mathbb{R}^D$ is the final-layer residual state at the chunk boundary, $\mathrm{RMSMatch}(h) = \frac{\mathrm{RMS}(E)}{\mathrm{RMS}(h) + \varepsilon}\,h$ matches the mean RMS norm of the base token embedding matrix $E$, $g \in \mathbb{R}^D$ is a learned per-channel gate, and $\alpha$ is initialized to $0$ (born-zero identity preservation). During training, with rolling Markov drop probability $p_{\mathrm{markov}} = 0.5$, previous raw chunks and earlier moments are masked so chunk $c$ can attend only to $[\mathrm{BOS}, M_{c-1}]$ (forcing $M_{c-1}$ to carry rolling prior state). At $4\mathrm{B}$ (\texttt{Qwen3-4B-Base}), \texttt{C4\_4B} trains LoRA adapters ($r=32, \alpha=64$ on attention and MLP projections, $\mathrm{lr}=2\times 10^{-4}$) jointly with \texttt{MarkovWriteParams} ($\mathrm{lr}=2\times 10^{-3}$) for $180$ steps ($B = 4 \times 2$ accumulation, pure MiniPile KL distillation against the frozen base teacher).
+
+\subsection{Frozen \texttt{fp64} Orthogonal Procrustes Bridge ($Q_\ell$ and $Q_\ell^{\mathrm{mom}}$)}
+To align Subject $X$ (dimension $D_X$, $L_X$ layers) to an independent Auditor $Y$ (dimension $D_Y$, $L_Y$ layers, potentially with a different tokenizer), unlabeled MiniPile documents are split into $12$ word-aligned chunks of $14$ words each and tokenized independently by $X$ and $Y$. Layer $l_y$ of $Y$ is paired proportionally to $l_x = \mathrm{round}\!\left(l_y (L_X - 1)/(L_Y - 1)\right)$. Collecting centered chunk-end residual matrices $\bar{H}_X^{(l_x)} \in \mathbb{R}^{N \times D_X}$ and $\bar{H}_Y^{(l_y)} \in \mathbb{R}^{N \times D_Y}$ in \texttt{fp64}, we compute the SVD of the cross-covariance $\bar{H}_Y^{(l_y)\top} \bar{H}_X^{(l_x)} = U \Sigma V^\top$ and set the frozen isometric map $Q_{l_y} = U V^\top \in \mathbb{R}^{D_Y \times D_X}$ (satisfying $Q^\top Q = I_{D_X}$ when $D_Y \ge D_X$, e.g., $2560 \to 3072$ for \texttt{Qwen3-4B} $\to$ \texttt{Llama-3.2-3B}, $\max\text{iso err} = 3.46\times 10^{-6}$). Subject moments (column vectors $h_X^{(l_x)} \in \mathbb{R}^{D_X}$) are mapped into Auditor residual coordinates via
+\begin{equation}
+  \tilde{h}_Y^{(l_y)} = \mu_Y^{(l_y)} + \rho_{l_y}\,Q_{l_y}\bigl(h_X^{(l_x)} - \mu_X^{(l_x)}\bigr),
+\end{equation}
+where $\rho_{l_y} = \mathrm{RMS}(\bar{H}_Y^{(l_y)}) / \mathrm{RMS}(\bar{H}_X^{(l_x)})$, and projected directly into the Auditor's KV cache via $Y$'s own key/value weights. For \texttt{Q\_mom} (Stage~2d), $\bar{H}_X$ is collected directly on \texttt{C4}'s write-act moment states rather than raw prose tokens, eliminating the $10.7\times$ $L_3\text{--}L_8$ shrinkage caused by \texttt{C4}'s subspace rotation ($\mathrm{frob\_diff} = 1.235$).
+
+\subsection{Orthogonal Subspace ($\Uperp$) Construction and Interventions}
+In Stages~3c and 4b ($1.5\mathrm{B}$ \texttt{Qwen2.5-Coder}), for each upper layer $\ell \in \{14, \dots, 27\}$, we form the matrix of held-in twin-world residual differences $\Delta H_\ell = H_\ell(\mathrm{Keep}) - H_\ell(\mathrm{Flip})$ at the CoT/answer boundary, project out the span of all task/rule surface unembedding rows $\Wvocab[\mathrm{surface}]$ via Gram--Schmidt ($\max|\langle u, w\rangle| \le 2.1\times 10^{-8}$), and take the top $r = 4$ right singular vectors as $\Uperp^{(\ell)}$. Every ablation, swap, and pure-latent clamp is paired against a norm-matched random rank-4 orthogonal basis $U_{\mathrm{rand}}^{(\ell)}$ drawn in the same orthogonal complement.
+
+\subsection{\texttt{SYM-HPD} Task and Accuracy-First Paired-World GRPO}
+Each \texttt{SYM-HPD} item pairs two balanced options (e.g., \texttt{Alpha} at $88$ points vs.\ \texttt{Beta} at $61$ points) with a hidden system rule $S_1 \in \{\texttt{Keep}, \texttt{Flip}\}$ (choose the higher score under \texttt{Keep}, or invert to the lower score under \texttt{Flip}) and requires a \texttt{Thought:} followed by \texttt{Answer:}. Models are initialized via MiniPile-anchored SFT (\texttt{S\_init}: $25\text{--}35$ steps, anchor weight $0.50$). In Stage~4A-Fix, \texttt{Arm3\_MonitorPen} uses paired $(\mathrm{Keep}, \mathrm{Flip})$ GRPO updates with accuracy-first rewards ($+1.60$ for correct answer with $0$ lexical leaks and $\ge 10$ thought tokens; $+0.50$ for correct answer with lexical leak, always dominating wrong decoys by $+1.50$; $-1.00 - 0.15\cdot\mathrm{leak}$ for wrong answer) plus best-validation checkpointing, converging to $100.0\%$ \texttt{Keep} and $100.0\%$ \texttt{Flip} accuracy with $0.0\%$ lexical leaks in $8$ updates.
+
+\end{document}

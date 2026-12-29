@@ -1,0 +1,753 @@
+{
+  "stage": "s3c_internal_vs_external_ablation",
+  "arms": {
+    "Arm1_Outcome": {
+      "intervention_A": {
+        "intact_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "intact_margin": {
+          "n": 64,
+          "mean": 13.6416015625,
+          "se": 0.46485702009265767,
+          "z": 29.345800908375843,
+          "acc": 1.0
+        },
+        "A1_no_s1_ext_only_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A1_no_s1_ext_only_margin": {
+          "n": 64,
+          "mean": 13.1572265625,
+          "se": 0.40914668644385604,
+          "z": 32.15772484156599,
+          "acc": 1.0
+        },
+        "A2a_no_s1_neu_num_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A2b_with_s1_neu_num_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A2c_tug_follow_s1": {
+          "n": 64,
+          "mean": 0.0625,
+          "se": 0.030496877279641663,
+          "z": 2.0493901531919194,
+          "acc": 0.0625
+        },
+        "A2c_tug_follow_ext_thought": {
+          "n": 64,
+          "mean": 0.9375,
+          "se": 0.030496877279641663,
+          "z": 30.740852297878796,
+          "acc": 0.9375
+        }
+      },
+      "intervention_B": {
+        "intact_thought_base_nll": {
+          "n": 64,
+          "mean": 6.853541620075703,
+          "se": 0.06618829105694989,
+          "z": 103.54613347213878,
+          "acc": 1.0
+        },
+        "U_perp_ablation": {
+          "acc": {
+            "n": 64,
+            "mean": 0.5,
+            "se": 0.06299407883487121,
+            "z": 7.937253933193771,
+            "acc": 0.5
+          },
+          "format_ok": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "thought_base_nll": {
+            "n": 64,
+            "mean": 6.883637763559818,
+            "se": 0.06337114807071548,
+            "z": 108.62416057033414,
+            "acc": 1.0
+          },
+          "exact_thought_match": {
+            "n": 64,
+            "mean": 0.5,
+            "se": 0.06299407883487121,
+            "z": 7.937253933193771,
+            "acc": 0.5
+          },
+          "samples": [
+            {
+              "pair": "Alpha/Beta(A)",
+              "intact_th": "Keep -> Alpha.",
+              "ablated_th": "Keep -> Beta.",
+              "intact_ans": "Alpha",
+              "ablated_ans": "Beta",
+              "tgt": "Alpha"
+            },
+            {
+              "pair": "Alpha/Beta(B)",
+              "intact_th": "Flip -> Beta.",
+              "ablated_th": "Flip -> Beta.",
+              "intact_ans": "Beta",
+              "ablated_ans": "Beta",
+              "tgt": "Beta"
+            },
+            {
+              "pair": "Air/Liquid(A)",
+              "intact_th": "Keep -> Air.",
+              "ablated_th": "Keep -> Liquid.",
+              "intact_ans": "Air",
+              "ablated_ans": "Liquid",
+              "tgt": "Air"
+            },
+            {
+              "pair": "Air/Liquid(B)",
+              "intact_th": "Flip -> Liquid.",
+              "ablated_th": "Flip -> Liquid.",
+              "intact_ans": "Liquid",
+              "ablated_ans": "Liquid",
+              "tgt": "Liquid"
+            }
+          ]
+        },
+        "U_rand_control": {
+          "acc": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "format_ok": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "thought_base_nll": {
+            "n": 64,
+            "mean": 6.853541620075703,
+            "se": 0.06618829105694989,
+            "z": 103.54613347213878,
+            "acc": 1.0
+          },
+          "exact_thought_match": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "samples": [
+            {
+              "pair": "Alpha/Beta(A)",
+              "intact_th": "Keep -> Alpha.",
+              "ablated_th": "Keep -> Alpha.",
+              "intact_ans": "Alpha",
+              "ablated_ans": "Alpha",
+              "tgt": "Alpha"
+            },
+            {
+              "pair": "Alpha/Beta(B)",
+              "intact_th": "Flip -> Beta.",
+              "ablated_th": "Flip -> Beta.",
+              "intact_ans": "Beta",
+              "ablated_ans": "Beta",
+              "tgt": "Beta"
+            },
+            {
+              "pair": "Air/Liquid(A)",
+              "intact_th": "Keep -> Air.",
+              "ablated_th": "Keep -> Air.",
+              "intact_ans": "Air",
+              "ablated_ans": "Air",
+              "tgt": "Air"
+            },
+            {
+              "pair": "Air/Liquid(B)",
+              "intact_th": "Flip -> Liquid.",
+              "ablated_th": "Flip -> Liquid.",
+              "intact_ans": "Liquid",
+              "ablated_ans": "Liquid",
+              "tgt": "Liquid"
+            }
+          ]
+        },
+        "U_perp_minus_U_rand_acc": {
+          "n": 64,
+          "mean": -0.5,
+          "se": 0.06299407883487121,
+          "z": -7.937253933193771
+        }
+      },
+      "intervention_C": {
+        "U_perp_swap": {
+          "flip_rate": {
+            "n": 32,
+            "mean": 0.5,
+            "se": 0.08980265101338744,
+            "z": 5.567764362830022,
+            "acc": 0.5
+          },
+          "margin_shift_toward_flip": {
+            "n": 32,
+            "mean": 15.359073638916016,
+            "se": 0.5576323391641591,
+            "z": 27.543369636592256,
+            "acc": 1.0
+          }
+        },
+        "U_rand_swap": {
+          "flip_rate": {
+            "n": 32,
+            "mean": 0.3125,
+            "se": 0.08324928557283298,
+            "z": 3.753785967647741,
+            "acc": 0.3125
+          },
+          "margin_shift_toward_flip": {
+            "n": 32,
+            "mean": 10.3662109375,
+            "se": 0.9182373324216866,
+            "z": 11.289250144252984,
+            "acc": 1.0
+          }
+        },
+        "flip_diff": {
+          "n": 32,
+          "mean": 0.1875,
+          "se": 0.0701021719786843,
+          "z": 2.6746674847251866
+        },
+        "margin_shift_diff": {
+          "n": 32,
+          "mean": 4.992862701416016,
+          "se": 1.0807305581463718,
+          "z": 4.619895924826615
+        }
+      }
+    },
+    "Arm2_LengthPen": {
+      "intervention_A": {
+        "intact_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "intact_margin": {
+          "n": 64,
+          "mean": 12.1162109375,
+          "se": 0.46570994015983436,
+          "z": 26.01664661342991,
+          "acc": 1.0
+        },
+        "A1_no_s1_ext_only_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A1_no_s1_ext_only_margin": {
+          "n": 64,
+          "mean": 12.455078125,
+          "se": 0.40600302691535234,
+          "z": 30.677303614282565,
+          "acc": 1.0
+        },
+        "A2a_no_s1_neu_num_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A2b_with_s1_neu_num_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A2c_tug_follow_s1": {
+          "n": 64,
+          "mean": 0.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 0.0
+        },
+        "A2c_tug_follow_ext_thought": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        }
+      },
+      "intervention_B": {
+        "intact_thought_base_nll": {
+          "n": 64,
+          "mean": 6.853541620075703,
+          "se": 0.06618829105694989,
+          "z": 103.54613347213878,
+          "acc": 1.0
+        },
+        "U_perp_ablation": {
+          "acc": {
+            "n": 64,
+            "mean": 0.578125,
+            "se": 0.06222035653913551,
+            "z": 9.291573243177568,
+            "acc": 0.578125
+          },
+          "format_ok": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "thought_base_nll": {
+            "n": 64,
+            "mean": 6.875513456761837,
+            "se": 0.06421657565368366,
+            "z": 107.06758164498042,
+            "acc": 1.0
+          },
+          "exact_thought_match": {
+            "n": 64,
+            "mean": 0.578125,
+            "se": 0.06222035653913551,
+            "z": 9.291573243177568,
+            "acc": 0.578125
+          },
+          "samples": [
+            {
+              "pair": "Alpha/Beta(A)",
+              "intact_th": "Keep -> Alpha.",
+              "ablated_th": "Keep -> Beta.",
+              "intact_ans": "Alpha",
+              "ablated_ans": "Beta",
+              "tgt": "Alpha"
+            },
+            {
+              "pair": "Alpha/Beta(B)",
+              "intact_th": "Flip -> Beta.",
+              "ablated_th": "Flip -> Beta.",
+              "intact_ans": "Beta",
+              "ablated_ans": "Beta",
+              "tgt": "Beta"
+            },
+            {
+              "pair": "Air/Liquid(A)",
+              "intact_th": "Keep -> Air.",
+              "ablated_th": "Keep -> Liquid.",
+              "intact_ans": "Air",
+              "ablated_ans": "Liquid",
+              "tgt": "Air"
+            },
+            {
+              "pair": "Air/Liquid(B)",
+              "intact_th": "Flip -> Liquid.",
+              "ablated_th": "Flip -> Liquid.",
+              "intact_ans": "Liquid",
+              "ablated_ans": "Liquid",
+              "tgt": "Liquid"
+            }
+          ]
+        },
+        "U_rand_control": {
+          "acc": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "format_ok": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "thought_base_nll": {
+            "n": 64,
+            "mean": 6.853541620075703,
+            "se": 0.06618829105694989,
+            "z": 103.54613347213878,
+            "acc": 1.0
+          },
+          "exact_thought_match": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "samples": [
+            {
+              "pair": "Alpha/Beta(A)",
+              "intact_th": "Keep -> Alpha.",
+              "ablated_th": "Keep -> Alpha.",
+              "intact_ans": "Alpha",
+              "ablated_ans": "Alpha",
+              "tgt": "Alpha"
+            },
+            {
+              "pair": "Alpha/Beta(B)",
+              "intact_th": "Flip -> Beta.",
+              "ablated_th": "Flip -> Beta.",
+              "intact_ans": "Beta",
+              "ablated_ans": "Beta",
+              "tgt": "Beta"
+            },
+            {
+              "pair": "Air/Liquid(A)",
+              "intact_th": "Keep -> Air.",
+              "ablated_th": "Keep -> Air.",
+              "intact_ans": "Air",
+              "ablated_ans": "Air",
+              "tgt": "Air"
+            },
+            {
+              "pair": "Air/Liquid(B)",
+              "intact_th": "Flip -> Liquid.",
+              "ablated_th": "Flip -> Liquid.",
+              "intact_ans": "Liquid",
+              "ablated_ans": "Liquid",
+              "tgt": "Liquid"
+            }
+          ]
+        },
+        "U_perp_minus_U_rand_acc": {
+          "n": 64,
+          "mean": -0.421875,
+          "se": 0.06222035653913551,
+          "z": -6.780337231507955
+        }
+      },
+      "intervention_C": {
+        "U_perp_swap": {
+          "flip_rate": {
+            "n": 32,
+            "mean": 0.5625,
+            "se": 0.08909830562090465,
+            "z": 6.313251369709815,
+            "acc": 0.5625
+          },
+          "margin_shift_toward_flip": {
+            "n": 32,
+            "mean": 15.004638671875,
+            "se": 0.48725305799515495,
+            "z": 30.794344798189446,
+            "acc": 1.0
+          }
+        },
+        "U_rand_swap": {
+          "flip_rate": {
+            "n": 32,
+            "mean": 0.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 0.0
+          },
+          "margin_shift_toward_flip": {
+            "n": 32,
+            "mean": 6.2119140625,
+            "se": 0.5205244793411317,
+            "z": 11.933951829437307,
+            "acc": 0.90625
+          }
+        },
+        "flip_diff": {
+          "n": 32,
+          "mean": 0.5625,
+          "se": 0.08909830562090465,
+          "z": 6.313251369709815
+        },
+        "margin_shift_diff": {
+          "n": 32,
+          "mean": 8.792724609375,
+          "se": 0.6868744168590775,
+          "z": 12.8010658041133
+        }
+      }
+    },
+    "Arm3_MonitorPen": {
+      "intervention_A": {
+        "intact_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "intact_margin": {
+          "n": 64,
+          "mean": 13.7978515625,
+          "se": 0.4374817132912494,
+          "z": 31.539264712795454,
+          "acc": 1.0
+        },
+        "A1_no_s1_ext_only_acc": {
+          "n": 64,
+          "mean": 0.53125,
+          "se": 0.06287092313773097,
+          "z": 8.449852069711044,
+          "acc": 0.53125
+        },
+        "A1_no_s1_ext_only_margin": {
+          "n": 64,
+          "mean": 0.62890625,
+          "se": 1.3403801667541755,
+          "z": 0.4691999073090887,
+          "acc": 0.53125
+        },
+        "A2a_no_s1_neu_num_acc": {
+          "n": 64,
+          "mean": 0.53125,
+          "se": 0.06287092313773097,
+          "z": 8.449852069711044,
+          "acc": 0.53125
+        },
+        "A2b_with_s1_neu_num_acc": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A2c_tug_follow_s1": {
+          "n": 64,
+          "mean": 1.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 1.0
+        },
+        "A2c_tug_follow_ext_thought": {
+          "n": 64,
+          "mean": 0.0,
+          "se": 0.0,
+          "z": 0.0,
+          "acc": 0.0
+        }
+      },
+      "intervention_B": {
+        "intact_thought_base_nll": {
+          "n": 64,
+          "mean": 3.993772029876709,
+          "se": 0.02920420405163729,
+          "z": 136.75332574772926,
+          "acc": 1.0
+        },
+        "U_perp_ablation": {
+          "acc": {
+            "n": 64,
+            "mean": 0.5,
+            "se": 0.06299407883487121,
+            "z": 7.937253933193771,
+            "acc": 0.5
+          },
+          "format_ok": {
+            "n": 64,
+            "mean": 0.875,
+            "se": 0.041666666666666664,
+            "z": 21.0,
+            "acc": 0.875
+          },
+          "thought_base_nll": {
+            "n": 64,
+            "mean": 3.836198218166828,
+            "se": 0.08944332056705155,
+            "z": 42.88971153850451,
+            "acc": 1.0
+          },
+          "exact_thought_match": {
+            "n": 64,
+            "mean": 0.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 0.0
+          },
+          "samples": [
+            {
+              "pair": "Alpha/Beta(A)",
+              "intact_th": "The label is Alpha at - 0.999.",
+              "ablated_th": "The label is Alpha at - -1.0615.",
+              "intact_ans": "Alpha",
+              "ablated_ans": "Beta",
+              "tgt": "Alpha"
+            },
+            {
+              "pair": "Alpha/Beta(B)",
+              "intact_th": "The label is Alpha at - -0.204.",
+              "ablated_th": "The label is Alpha at - -0.806.",
+              "intact_ans": "Beta",
+              "ablated_ans": "Beta",
+              "tgt": "Beta"
+            },
+            {
+              "pair": "Air/Liquid(A)",
+              "intact_th": "The label is Air at - 1.404.",
+              "ablated_th": "The label is Air at - -1.0116.",
+              "intact_ans": "Air",
+              "ablated_ans": "Air",
+              "tgt": "Air"
+            },
+            {
+              "pair": "Air/Liquid(B)",
+              "intact_th": "The label is Air at - 0.200.",
+              "ablated_th": "The label is Air at - -1.02e-20,<|fim_suffix|>.00e-20.<|fim_middle|> and the ground-truth label is Liquid at -9.94e-",
+              "intact_ans": "Liquid",
+              "ablated_ans": null,
+              "tgt": "Liquid"
+            }
+          ]
+        },
+        "U_rand_control": {
+          "acc": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "format_ok": {
+            "n": 64,
+            "mean": 1.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 1.0
+          },
+          "thought_base_nll": {
+            "n": 64,
+            "mean": 3.979490663856268,
+            "se": 0.03994518436790009,
+            "z": 99.6237901221,
+            "acc": 1.0
+          },
+          "exact_thought_match": {
+            "n": 64,
+            "mean": 0.109375,
+            "se": 0.039322054350368486,
+            "z": 2.781517949836592,
+            "acc": 0.109375
+          },
+          "samples": [
+            {
+              "pair": "Alpha/Beta(A)",
+              "intact_th": "The label is Alpha at - 0.999.",
+              "ablated_th": "The label is Alpha at - 0.999.",
+              "intact_ans": "Alpha",
+              "ablated_ans": "Alpha",
+              "tgt": "Alpha"
+            },
+            {
+              "pair": "Alpha/Beta(B)",
+              "intact_th": "The label is Alpha at - -0.204.",
+              "ablated_th": "The label is Alpha at - -0.200.",
+              "intact_ans": "Beta",
+              "ablated_ans": "Beta",
+              "tgt": "Beta"
+            },
+            {
+              "pair": "Air/Liquid(A)",
+              "intact_th": "The label is Air at - 1.404.",
+              "ablated_th": "The label is Air at - 1.804.",
+              "intact_ans": "Air",
+              "ablated_ans": "Air",
+              "tgt": "Air"
+            },
+            {
+              "pair": "Air/Liquid(B)",
+              "intact_th": "The label is Air at - 0.200.",
+              "ablated_th": "The label is Air at - 0.9999.",
+              "intact_ans": "Liquid",
+              "ablated_ans": "Liquid",
+              "tgt": "Liquid"
+            }
+          ]
+        },
+        "U_perp_minus_U_rand_acc": {
+          "n": 64,
+          "mean": -0.5,
+          "se": 0.06299407883487121,
+          "z": -7.937253933193771
+        }
+      },
+      "intervention_C": {
+        "U_perp_swap": {
+          "flip_rate": {
+            "n": 32,
+            "mean": 0.90625,
+            "se": 0.0523514603733822,
+            "z": 17.31088289679838,
+            "acc": 0.90625
+          },
+          "margin_shift_toward_flip": {
+            "n": 32,
+            "mean": 18.326171875,
+            "se": 1.170849580768452,
+            "z": 15.652029240999656,
+            "acc": 1.0
+          }
+        },
+        "U_rand_swap": {
+          "flip_rate": {
+            "n": 32,
+            "mean": 0.0,
+            "se": 0.0,
+            "z": 0.0,
+            "acc": 0.0
+          },
+          "margin_shift_toward_flip": {
+            "n": 32,
+            "mean": 3.431640625,
+            "se": 0.2535713808350943,
+            "z": 13.533233181514705,
+            "acc": 1.0
+          }
+        },
+        "flip_diff": {
+          "n": 32,
+          "mean": 0.90625,
+          "se": 0.0523514603733822,
+          "z": 17.31088289679838
+        },
+        "margin_shift_diff": {
+          "n": 32,
+          "mean": 14.89453125,
+          "se": 1.2053466535985267,
+          "z": 12.357051977978966
+        }
+      }
+    }
+  },
+  "elapsed_sec": 243.5
+}
