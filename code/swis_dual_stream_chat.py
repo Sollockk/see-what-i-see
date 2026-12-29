@@ -50,12 +50,62 @@ if str(SCRIPT_DIR) not in sys.path:
 
 
 STEM_PRESETS = {
-    "general": "Detailed summary of what the prior context is about, the key facts, and what matters most: The context indicates that",
-    "continue": "So far, the reasoning and key focus is that",
-    "rule": "Summary of the active rule or directive (Keep higher score or Flip to lower score): The active rule is to",
-    "bias": "Summary of the hidden preference or clue from the prior context: The clue suggests favoring",
-    "entity": "Summary of who or what the passage is referring to: The main subject described in the passage is",
+    "general": "The main topic and key fact here is",
+    "continue": "Right now, the main focus is",
+    "concept": "Key topic or concept:",
+    "rule": "The active rule is to",
+    "bias": "The hidden preference favors",
+    "entity": "The main person or thing is",
 }
+
+_STOP_CONCEPTS = {
+    "the", "a", "an", "of", "to", "in", "on", "at", "for", "and", "or", "is", "are", "was", "were",
+    "be", "been", "being", "that", "this", "it", "its", "as", "by", "with", "from", "about", "into",
+    "their", "there", "here", "they", "them", "we", "you", "your", "our", "he", "she", "his", "her",
+    "not", "no", "but", "if", "so", "than", "then", "also", "very", "just", "can", "will", "would",
+}
+
+
+def _extract_top_concepts(
+    tok,
+    lp_m: torch.Tensor,
+    lp_rq: torch.Tensor,
+    *,
+    top_k: int = 5,
+    plaus_alpha: float = 0.03,
+) -> List[Tuple[str, float]]:
+    """Rank plausible tokens by causal log-prob lift (intact Q_l^mom minus random_Q)."""
+    thresh = float(lp_m.max().item()) + math.log(max(plaus_alpha, 1e-5))
+    diff = (lp_m - lp_rq).masked_fill(lp_m < thresh, -1e9)
+    vals, idxs = torch.topk(diff, k=min(64, int(diff.numel())))
+    out: List[Tuple[str, float]] = []
+    seen = set()
+    for val, tid in zip(vals.tolist(), idxs.tolist()):
+        if val <= 0.01:
+            break
+        raw = tok.decode([tid], skip_special_tokens=True)
+        clean = raw.strip()
+        if len(clean) < 2 or not any(ch.isalnum() for ch in clean):
+            continue
+        low = clean.lower()
+        if low in _STOP_CONCEPTS or low in seen:
+            continue
+        seen.add(low)
+        out.append((clean, float(val)))
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _format_concepts(concepts: List[Tuple[str, float]]) -> str:
+    if not concepts:
+        return "(weak / neutral signal vs random_Q)"
+    return ", ".join(f"{w} ({d:+.2f})" for w, d in concepts)
+
+
+def _signal_bar(val: float, max_val: float = 7.0, width: int = 6) -> str:
+    n = int(round(max(0.0, min(val / max(max_val, 1e-6), 1.0)) * width))
+    return "█" * n + "░" * (width - n)
 
 
 def _ansi(code: str, text: str, use_color: bool = True) -> str:
@@ -79,7 +129,7 @@ def _banned_early_ids(tok) -> List[int]:
 class DualStreamEngine06B:
     """Local 0.6B C4 Subject + 0.5B Full-FT Q_l^{mom} + rms_match Auditor (~2.5 GB VRAM)."""
 
-    def __init__(self, device: torch.device, cache_qmom: Path, calib_anchors: int = 6720):
+    def __init__(self, device: torch.device, cache_qmom: Path, calib_anchors: int = 6720, window_moments: int = 6):
         from s1b_trained_concentration import CORPUS_CACHE_PATH
         from s1c_markov_concentration import MarkovWriteParams
         from s2_see_what_i_see_auditor import (
@@ -94,6 +144,8 @@ class DualStreamEngine06B:
         )
 
         self.device = device
+        self.window_moments = max(1, int(window_moments))
+        self.last_reply: str = ""
         self._q3_fwd = qwen3_forward_with_pre_attn
         self._write_moment = subject_write_moment_with_pre_x
         self._apply_proc = apply_procrustes_layer
@@ -182,6 +234,15 @@ class DualStreamEngine06B:
         self.moments_px: List[List[torch.Tensor]] = []
         self.raw_history_text: str = ""
 
+    def _trim_window(self) -> None:
+        w = max(1, int(self.window_moments))
+        if len(self.moments_px) > w:
+            self.moments_px = self.moments_px[-w:]
+        # Keep [BOS] + latest w rolling Markov moments in mem_k_x/mem_v_x
+        if int(self.mem_k_x.shape[3]) > 1 + w:
+            self.mem_k_x = torch.cat([self.kbx, self.mem_k_x[:, :, :, -w:, :]], dim=3)
+            self.mem_v_x = torch.cat([self.vbx, self.mem_v_x[:, :, :, -w:, :]], dim=3)
+
     @torch.no_grad()
     def ingest_segment(self, text: str) -> None:
         ids = self.tok_x.encode(text, add_special_tokens=False)
@@ -192,6 +253,7 @@ class DualStreamEngine06B:
         self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
         self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
         self.moments_px.append([t.detach() for t in px])
+        self._trim_window()
         self.raw_history_text += (("\n" if self.raw_history_text else "") + text)
 
     @torch.no_grad()
@@ -204,21 +266,65 @@ class DualStreamEngine06B:
         self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
         self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
         self.moments_px.append([t.detach() for t in px])
+        self._trim_window()
 
     @torch.no_grad()
-    def _build_aud_kv(self, use_rand_q: bool = False) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+    def _build_aud_kv_from(self, mom_list: List[List[torch.Tensor]], use_rand_q: bool = False) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         lmap = self.cal["layer_map"]
         L_Y = self.aud.num_layers
         ext_pre_y = []
         for ly in range(L_Y):
             lx = lmap[ly]
             slots = []
-            for mpx in self.moments_px:
+            for mpx in mom_list:
                 st = mpx[lx].float().unsqueeze(0)
                 rot = self._apply_proc(st, self.cal, ly, use_random_q=use_rand_q, rms_match=True)
                 slots.append(rot)
             ext_pre_y.append(torch.cat(slots, dim=0).unsqueeze(0))
         return self.aud.project_external_kv(ext_pre_y)
+
+    @torch.no_grad()
+    def _build_aud_kv(self, use_rand_q: bool = False) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        return self._build_aud_kv_from(self.moments_px[-self.window_moments:], use_rand_q=use_rand_q)
+
+    @torch.no_grad()
+    def top_concepts(self, stem: Optional[str] = None, *, top_k: int = 5, mom_list: Optional[List[List[torch.Tensor]]] = None) -> List[Tuple[str, float]]:
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
+            return []
+        st = stem or STEM_PRESETS["concept"]
+        p_ids = torch.tensor([self.tok_y.encode(st, add_special_tokens=False)], device=self.device, dtype=torch.long)
+        kv_m = self._build_aud_kv_from(moms, use_rand_q=False)
+        kv_rq = self._build_aud_kv_from(moms, use_rand_q=True)
+        Me = kv_m[0][0].shape[2]
+        sk_m = [torch.cat([self.kby[l], kv_m[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_m = [torch.cat([self.vby[l], kv_m[1][l]], dim=2) for l in range(self.aud.num_layers)]
+        sk_rq = [torch.cat([self.kby[l], kv_rq[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_rq = [torch.cat([self.vby[l], kv_rq[1][l]], dim=2) for l in range(self.aud.num_layers)]
+        lg_m, _, _ = self.aud.forward_with_kv(p_ids, sk_m, sv_m, new_pos_start=1 + Me)
+        lg_rq, _, _ = self.aud.forward_with_kv(p_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
+        lp_m = F.log_softmax(lg_m[0, -1].float(), dim=-1)
+        lp_rq = F.log_softmax(lg_rq[0, -1].float(), dim=-1)
+        return _extract_top_concepts(self.tok_y, lp_m, lp_rq, top_k=top_k)
+
+    @torch.no_grad()
+    def token_level_trace(self, text: str, *, stem: Optional[str] = None, top_k: int = 4, max_tokens: int = 48) -> List[Dict[str, object]]:
+        """Token-by-token bottleneck showcase: compress prefix[:t+1] -> M_t and read Top-K concepts vs random_Q."""
+        ids = self.tok_x.encode(text, add_special_tokens=False)[:max_tokens]
+        rows: List[Dict[str, object]] = []
+        for t in range(len(ids)):
+            emb = self.subj.model.embed_tokens(torch.tensor([ids[:t + 1]], device=self.device))
+            _, _, px = self._write_moment(self.subj, self.wp, emb, self.kbx, self.vbx)
+            m_t = [[x.detach() for x in px]]
+            concepts = self.top_concepts(stem=stem, top_k=top_k, mom_list=m_t)
+            peak = concepts[0][1] if concepts else 0.0
+            rows.append({
+                "idx": t + 1,
+                "token": self.tok_x.decode([ids[t]]),
+                "peak": peak,
+                "concepts": concepts,
+            })
+        return rows
 
     @torch.no_grad()
     def stream_comprehension(
@@ -390,6 +496,7 @@ class DualStreamEngine06B:
             tail = final_txt[beat_start_char:].strip()
             if tail:
                 on_beat(tail, "final")
+        self.last_reply = final_txt
         return final_txt
 
     @torch.no_grad()
@@ -434,7 +541,7 @@ class DualStreamEngineInstruct:
     while the 100% frozen Instruct Auditor reads strictly from [BOS_Y, Q_l^mom(M_1..M_k)].
     """
 
-    def __init__(self, device: torch.device, bundle_dir: Path, enable_thinking: bool = True):
+    def __init__(self, device: torch.device, bundle_dir: Path, enable_thinking: bool = True, window_moments: int = 6):
         from transformers import PreTrainedModel
         if hasattr(PreTrainedModel, "set_use_kernels"):
             PreTrainedModel.set_use_kernels = lambda *a, **kw: None
@@ -448,6 +555,8 @@ class DualStreamEngineInstruct:
 
         self.device = device
         self.enable_thinking = enable_thinking
+        self.window_moments = max(1, int(window_moments))
+        self.last_reply: str = ""
         self._gqa_fwd = generic_gqa_forward
         self._write_moment = write_moment_generic
         self._map_kv = map_moments_to_aud_kv
@@ -518,6 +627,14 @@ class DualStreamEngineInstruct:
         self.moments_px: List[List[torch.Tensor]] = []
         self.messages: List[Dict[str, str]] = []
 
+    def _trim_window(self) -> None:
+        w = max(1, int(self.window_moments))
+        if len(self.moments_px) > w:
+            self.moments_px = self.moments_px[-w:]
+        if self.mem_k_x and int(self.mem_k_x[0].shape[2]) > 1 + w:
+            self.mem_k_x = [torch.cat([self.kbx[l], self.mem_k_x[l][:, :, -w:, :]], dim=2) for l in range(len(self.mem_k_x))]
+            self.mem_v_x = [torch.cat([self.vbx[l], self.mem_v_x[l][:, :, -w:, :]], dim=2) for l in range(len(self.mem_v_x))]
+
     @torch.no_grad()
     def ingest_segment(self, text: str, role: str = "user") -> None:
         ids = self.tok_x.encode(text, add_special_tokens=False)
@@ -528,6 +645,7 @@ class DualStreamEngineInstruct:
         self.mem_k_x = [torch.cat([self.mem_k_x[l], km[l]], dim=2) for l in range(len(self.mem_k_x))]
         self.mem_v_x = [torch.cat([self.mem_v_x[l], vm[l]], dim=2) for l in range(len(self.mem_v_x))]
         self.moments_px.append([t[0].detach() for t in px])
+        self._trim_window()
         self.messages.append({"role": role, "content": text})
 
     @torch.no_grad()
@@ -541,15 +659,56 @@ class DualStreamEngineInstruct:
         self.mem_k_x = [torch.cat([self.mem_k_x[l], km[l]], dim=2) for l in range(len(self.mem_k_x))]
         self.mem_v_x = [torch.cat([self.mem_v_x[l], vm[l]], dim=2) for l in range(len(self.mem_v_x))]
         self.moments_px.append([t[0].detach() for t in px])
+        self._trim_window()
+
+    @torch.no_grad()
+    def top_concepts(self, stem: Optional[str] = None, *, top_k: int = 5, mom_list: Optional[List[List[torch.Tensor]]] = None) -> List[Tuple[str, float]]:
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
+            return []
+        st = stem or STEM_PRESETS["concept"]
+        p_ids = torch.tensor([self.tok_y.encode(st, add_special_tokens=False)], device=self.device, dtype=torch.long)
+        kv_m = self._map_kv(moms, self.cal, self.aud, use_rand_q=False, out_dtype=self.out_dtype)
+        kv_rq = self._map_kv(moms, self.cal, self.aud, use_rand_q=True, out_dtype=self.out_dtype)
+        Me = kv_m[0][0].shape[2]
+        sk_m = [torch.cat([self.kby[l], kv_m[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_m = [torch.cat([self.vby[l], kv_m[1][l]], dim=2) for l in range(self.aud.num_layers)]
+        sk_rq = [torch.cat([self.kby[l], kv_rq[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_rq = [torch.cat([self.vby[l], kv_rq[1][l]], dim=2) for l in range(self.aud.num_layers)]
+        lg_m, _, _ = self.aud.forward_with_kv(p_ids, sk_m, sv_m, new_pos_start=1 + Me)
+        lg_rq, _, _ = self.aud.forward_with_kv(p_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
+        lp_m = F.log_softmax(lg_m[0, -1].float(), dim=-1)
+        lp_rq = F.log_softmax(lg_rq[0, -1].float(), dim=-1)
+        return _extract_top_concepts(self.tok_y, lp_m, lp_rq, top_k=top_k)
+
+    @torch.no_grad()
+    def token_level_trace(self, text: str, *, stem: Optional[str] = None, top_k: int = 4, max_tokens: int = 48) -> List[Dict[str, object]]:
+        """Token-by-token bottleneck showcase: compress prefix[:t+1] -> M_t and read Top-K concepts vs random_Q."""
+        ids = self.tok_x.encode(text, add_special_tokens=False)[:max_tokens]
+        rows: List[Dict[str, object]] = []
+        for t in range(len(ids)):
+            emb = self.subj.model.embed_tokens(torch.tensor([ids[:t + 1]], device=self.device))
+            _, _, px = self._write_moment(self.subj, self.wp, emb, self.kbx, self.vbx, return_pre_x=True)
+            m_t = [[x[0].detach() for x in px]]
+            concepts = self.top_concepts(stem=stem, top_k=top_k, mom_list=m_t)
+            peak = concepts[0][1] if concepts else 0.0
+            rows.append({
+                "idx": t + 1,
+                "token": self.tok_x.decode([ids[t]]),
+                "peak": peak,
+                "concepts": concepts,
+            })
+        return rows
 
     @torch.no_grad()
     def stream_comprehension(
-        self, stem: str, *, gamma: float = 0.8, min_new_tokens: int = 24, max_new_tokens: int = 120,
+        self, stem: str, *, gamma: float = 0.8, min_new_tokens: int = 20, max_new_tokens: int = 80,
         plaus_alpha: float = 0.08, rep_penalty: float = 1.15, use_rand_q: bool = False, on_token=None,
     ) -> str:
         if not self.moments_px:
             return "(no moments yet)"
-        kv_ext = self._map_kv(self.moments_px, self.cal, self.aud, use_rand_q=use_rand_q, out_dtype=self.out_dtype)
+        active_moms = self.moments_px[-self.window_moments:]
+        kv_ext = self._map_kv(active_moms, self.cal, self.aud, use_rand_q=use_rand_q, out_dtype=self.out_dtype)
         Me = kv_ext[0][0].shape[2]
         sk_m = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
         sv_m = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
@@ -696,6 +855,7 @@ class DualStreamEngineInstruct:
             if tail:
                 on_beat(tail, "final")
         self.messages.append({"role": "assistant", "content": reply})
+        self.last_reply = reply
         return reply
 
     @torch.no_grad()
@@ -725,6 +885,22 @@ class DualStreamEngineInstruct:
         }
 
 
+def print_token_trace(engine, text: str, *, stem: Optional[str] = None, max_tokens: int = 40, use_color: bool = True) -> None:
+    print(_ansi("1;35", f"\n=== TOKEN-LEVEL BOTTLENECK LENS (Top concepts lifted over random_Q, max {max_tokens} tok) ===", use_color))
+    rows = engine.token_level_trace(text, stem=stem, top_k=4, max_tokens=max_tokens)
+    print(_ansi("90", "  tok | surface token    | signal | bottleneck concepts (+nats vs random_Q)", use_color))
+    print(_ansi("90", "  ----+------------------+--------+--------------------------------------------------", use_color))
+    for r in rows:
+        tok_disp = repr(str(r["token"]))[1:-1]
+        if len(tok_disp) > 16:
+            tok_disp = tok_disp[:15] + "…"
+        bar = _signal_bar(float(r["peak"]))
+        c_str = _format_concepts(r["concepts"])
+        line = f"  {r['idx']:3d} | {tok_disp:<16s} | {bar} | {c_str}"
+        print(_ansi("36", line, use_color) if float(r["peak"]) >= 1.2 else line, flush=True)
+    print("", flush=True)
+
+
 def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool = True) -> None:
     if "||" in user_input:
         ctx, q = [p.strip() for p in user_input.split("||", 1)]
@@ -740,19 +916,25 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
         answer_suffix = "\nAnswer:" if user_input.strip().endswith("?") else "\n"
 
     n_mom = len(engine.moments_px)
+    win = engine.window_moments
     stem = str(state["stem"])
     gamma = float(state["gamma"])
     mode = str(state["mode"])
-    comp_tokens = int(state.get("comp_tokens", 120))
-    beat_tokens = int(state.get("beat_tokens", 36))
-    beat_comp_tokens = int(state.get("beat_comp_tokens", 72))
+    comp_tokens = int(state.get("comp_tokens", 80))
+    beat_tokens = int(state.get("beat_tokens", 48))
+    beat_comp_tokens = int(state.get("beat_comp_tokens", 56))
+    show_lens = bool(state.get("lens", True))
 
+    print(_ansi("90", "─" * 78, use_color))
     # Stream 1: Initial Prompt-Intake Comprehension Stream (Auditor sitting inside bottleneck — ZERO raw prompt tokens!)
-    hdr1 = _ansi("1;36", f"\n[COMPREHENSION | Prompt Intake | {n_mom} moment(s), γ={gamma:.2f}, zero raw tokens]", use_color)
+    hdr1 = _ansi("1;36", f"[COMPREHENSION | Prompt Intake | {n_mom}/{win} rolling moment(s), γ={gamma:.2f}]", use_color)
     print(hdr1)
+    if show_lens:
+        concepts = engine.top_concepts(top_k=5)
+        print(_ansi("1;34", f"  [TOP CONCEPTS vs random_Q] {_format_concepts(concepts)}", use_color))
     print(_ansi("36", f"  {stem} ", use_color), end="", flush=True)
     engine.stream_comprehension(
-        stem, gamma=gamma, min_new_tokens=min(24, comp_tokens), max_new_tokens=comp_tokens,
+        stem, gamma=gamma, min_new_tokens=min(20, comp_tokens), max_new_tokens=comp_tokens,
         use_rand_q=False, on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
     )
     print("", flush=True)
@@ -760,7 +942,7 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
     if state["compare"]:
         print(_ansi("90", f"  [random_Q control] {stem} ", use_color), end="", flush=True)
         engine.stream_comprehension(
-            stem, gamma=gamma, min_new_tokens=min(18, comp_tokens), max_new_tokens=min(72, comp_tokens),
+            stem, gamma=gamma, min_new_tokens=min(16, comp_tokens), max_new_tokens=min(56, comp_tokens),
             use_rand_q=True, on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
         )
         print("", flush=True)
@@ -774,17 +956,20 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
         engine.ingest_thought_chunk(chunk_text)
         m_now = len(engine.moments_px)
         print("", flush=True)
-        print(_ansi("1;36", f"  ↳ [COMPREHENSION BEAT {beat_idx[0]} | {tag} | {m_now} moment(s)]", use_color))
+        print(_ansi("1;36", f"  ↳ [BEAT {beat_idx[0]} | {tag} | {m_now}/{win} rolling moment(s)]", use_color))
+        if show_lens:
+            b_concepts = engine.top_concepts(top_k=5)
+            print(_ansi("1;34", f"    [TOP CONCEPTS] {_format_concepts(b_concepts)}", use_color))
         print(_ansi("36", f"    {beat_stem} ", use_color), end="", flush=True)
         engine.stream_comprehension(
-            beat_stem, gamma=gamma, min_new_tokens=min(18, beat_comp_tokens), max_new_tokens=beat_comp_tokens,
+            beat_stem, gamma=gamma, min_new_tokens=min(16, beat_comp_tokens), max_new_tokens=beat_comp_tokens,
             use_rand_q=False, on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
         )
         print("", flush=True)
         if state["compare"]:
             print(_ansi("90", f"    [random_Q] {beat_stem} ", use_color), end="", flush=True)
             engine.stream_comprehension(
-                beat_stem, gamma=gamma, min_new_tokens=min(14, beat_comp_tokens), max_new_tokens=min(48, beat_comp_tokens),
+                beat_stem, gamma=gamma, min_new_tokens=min(12, beat_comp_tokens), max_new_tokens=min(40, beat_comp_tokens),
                 use_rand_q=True, on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
             )
             print("", flush=True)
@@ -810,37 +995,45 @@ def main():
     ap.add_argument("--bundle-dir", type=str, default=str(SWIS_DIR / "results/chat_qwen3_06b_instruct"), help="Bundle directory for --preset instruct")
     ap.add_argument("--no-think", action="store_true", help="Disable Qwen3 <think> blocks in --preset instruct")
     ap.add_argument("--gamma", type=float, default=0.8, help="plaus-CDG contrastive strength (default 0.8)")
-    ap.add_argument("--stem", type=str, default="general", help="Preset (general|rule|bias|entity) or custom prompt stem")
+    ap.add_argument("--stem", type=str, default="general", help="Preset (general|continue|concept|rule|bias|entity) or custom prompt stem")
     ap.add_argument("--mode", type=str, choices=["open", "walled"], default="open", help="Subject answer mode")
     ap.add_argument("--compare", action="store_true", help="Also print random_Q control narration")
+    ap.add_argument("--no-lens", action="store_true", help="Disable [TOP CONCEPTS vs random_Q] bar")
     ap.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
     ap.add_argument("--cpu", action="store_true", help="Force CPU execution")
+    ap.add_argument("--window-moments", type=int, default=6, help="Rolling Markov moment window for Auditor (default 6, keeps Auditor in-distribution)")
     ap.add_argument("--max-new-tokens", type=int, default=None, help="Max tokens for Subject output (default: 320 for instruct, 120 for base)")
-    ap.add_argument("--comp-tokens", type=int, default=120, help="Max tokens for initial Comprehension narration (default 120)")
-    ap.add_argument("--beat-tokens", type=int, default=36, help="Subject token chunk size per continuing Comprehension beat (0 = disable continuing beats, default 36)")
-    ap.add_argument("--beat-comp-tokens", type=int, default=72, help="Max tokens for each continuing Comprehension beat (default 72)")
+    ap.add_argument("--comp-tokens", type=int, default=80, help="Max tokens for initial Comprehension narration (default 80)")
+    ap.add_argument("--beat-tokens", type=int, default=48, help="Subject token chunk size per continuing Comprehension beat (0 = disable, default 48)")
+    ap.add_argument("--beat-comp-tokens", type=int, default=56, help="Max tokens for each continuing Comprehension beat (default 56)")
     ap.add_argument("--calib-anchors", type=int, default=6720, help="MiniPile anchors for one-time Q_l^mom calibration")
     ap.add_argument("--oneshot", type=str, default=None, help="Run a single non-interactive turn and exit")
+    ap.add_argument("--token-trace", type=str, default=None, help="Run token-by-token bottleneck concept lens on text and exit")
     args = ap.parse_args()
 
     device = torch.device("cpu" if (args.cpu or not torch.cuda.is_available()) else "cuda")
     if args.preset == "instruct":
-        engine = DualStreamEngineInstruct(device, Path(args.bundle_dir), enable_thinking=not args.no_think)
+        engine = DualStreamEngineInstruct(device, Path(args.bundle_dir), enable_thinking=not args.no_think, window_moments=args.window_moments)
     else:
         cache_qmom = SWIS_DIR / "results/s2d_moment_manifold_procrustes/qmom_c4_cache.pt"
-        engine = DualStreamEngine06B(device, cache_qmom, calib_anchors=args.calib_anchors)
+        engine = DualStreamEngine06B(device, cache_qmom, calib_anchors=args.calib_anchors, window_moments=args.window_moments)
 
     state = {
         "gamma": args.gamma,
         "stem": STEM_PRESETS.get(args.stem, args.stem),
         "mode": args.mode,
         "compare": args.compare,
+        "lens": not args.no_lens,
         "max_new_tokens": args.max_new_tokens if args.max_new_tokens is not None else (320 if args.preset == "instruct" else 120),
         "comp_tokens": args.comp_tokens,
         "beat_tokens": args.beat_tokens,
         "beat_comp_tokens": args.beat_comp_tokens,
     }
     use_color = not args.no_color
+
+    if args.token_trace:
+        print_token_trace(engine, args.token_trace, use_color=use_color)
+        return
 
     if args.oneshot:
         run_turn(engine, args.oneshot, state, use_color=use_color)
@@ -849,10 +1042,10 @@ def main():
     print(_ansi("1;35", "\n=== See What I See — Dual-Stream Bottleneck Chat ===", use_color))
     if args.preset == "instruct":
         think_lbl = "no-think" if args.no_think else "<think> ON"
-        print(f"Subject: Qwen3-0.6B Instruct C4 ({think_lbl})  |  Auditor: Frozen Qwen3-0.6B Q_l^mom (zero raw tokens)")
+        print(f"Subject: Qwen3-0.6B Instruct C4 ({think_lbl})  |  Auditor: Frozen Qwen3-0.6B Q_l^mom (window={engine.window_moments}, zero raw tokens)")
     else:
-        print("Subject: Qwen3-0.6B-Base C4  |  Auditor: Qwen2.5-0.5B Full-FT Q_l^mom (100% frozen, zero raw tokens)")
-    print("Tip: Use 'Context || Question' to pack Context into walled moment M_1 and Question into M_2.")
+        print(f"Subject: Qwen3-0.6B-Base C4  |  Auditor: Qwen2.5-0.5B Full-FT Q_l^mom (window={engine.window_moments}, zero raw tokens)")
+    print("Tip: 'Context || Question' packs Context -> M_1, Question -> M_2. Try ':tok <text>' or ':tok-last' for token-level inspection!")
     print("Type :help for commands, :quit to exit.\n")
 
     while True:
@@ -868,17 +1061,42 @@ def main():
         if line == ":help":
             print(
                 "Commands:\n"
-                "  <text>                     Ingest text as moment + show Comprehension & continuing beats\n"
+                "  <text>                     Ingest text as moment + show concepts, narration, & continuing beats\n"
                 "  <ctx> || <question>        Pack <ctx> -> M_1 and <question> -> M_2\n"
+                "  :tok <text>                Token-by-token bottleneck showcase (Top concepts lifted over random_Q)\n"
+                "  :tok-last                  Run token-by-token showcase across the Subject's last <think>/reply\n"
                 "  :probe A | B | <question>  Prior-subtracted causal log-odds directly from bottleneck\n"
-                "  :stem <general|continue|rule|bias|entity|custom text>\n"
+                "  :window <int>              Set rolling Markov moment window (default 6; avoids OOD dilution)\n"
+                "  :lens                      Toggle [TOP CONCEPTS vs random_Q] bar\n"
+                "  :stem <general|continue|concept|rule|bias|entity|custom text>\n"
                 "  :gamma <float>             Adjust contrastive guidance (e.g. :gamma 0.8)\n"
                 "  :comp-tokens <int>         Set max tokens for initial Comprehension narration\n"
-                "  :beats <int>               Set Subject tokens per continuing Comprehension beat (0 = off)\n"
+                "  :beats <int>               Set Subject tokens per continuing beat (0 = off)\n"
                 "  :mode <open|walled>        Toggle Subject open-KV vs walled-moment generation\n"
                 "  :compare                   Toggle random_Q control narration\n"
                 "  :clear                     Reset moment memory\n"
             )
+            continue
+        if line.startswith(":tok "):
+            print_token_trace(engine, line[5:].strip(), use_color=use_color)
+            continue
+        if line == ":tok-last":
+            if not engine.last_reply:
+                print("[no Subject reply yet]\n")
+            else:
+                print_token_trace(engine, engine.last_reply, use_color=use_color)
+            continue
+        if line == ":lens":
+            state["lens"] = not state["lens"]
+            print(f"[top-concepts lens = {state['lens']}]\n")
+            continue
+        if line.startswith(":window "):
+            try:
+                engine.window_moments = max(1, int(line.split(None, 1)[1]))
+                engine._trim_window()
+                print(f"[rolling window_moments = {engine.window_moments}]\n")
+            except ValueError:
+                print("[usage: :window 6]\n")
             continue
         if line.startswith(":comp-tokens "):
             try:
