@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>See What I See — Bottleneck Explorer</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel2: #161f30;
+    --border: #243047;
+    --text: #e5edf7;
+    --muted: #8b9bb4;
+    --cyan: #38bdf8;
+    --cyan-dim: rgba(56, 189, 248, 0.14);
+    --green: #4ade80;
+    --green-dim: rgba(74, 222, 128, 0.14);
+    --gold: #fbbf24;
+    --gold-dim: rgba(251, 191, 36, 0.16);
+    --purple: #c084fc;
+    --purple-dim: rgba(192, 132, 252, 0.16);
+    --red: #f87171;
+    --red-dim: rgba(248, 113, 113, 0.16);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; line-height: 1.5;
+    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 28px; height: 28px; border-radius: 7px;
+    background: linear-gradient(135deg, #38bdf8, #818cf8);
+    display: grid; place-items: center; font-weight: 800; color: #06101d; font-size: 13px;
+  }
+  .title { font-weight: 700; font-size: 15px; letter-spacing: 0.2px; }
+  .subtitle { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .tabs { display: flex; gap: 6px; }
+  .tab-btn {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 13px;
+    transition: all 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--panel2); }
+  .tab-btn.active { color: var(--cyan); background: var(--cyan-dim); border-color: rgba(56,189,248,0.35); }
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+  .ctrl-pill {
+    display: flex; align-items: center; gap: 5px; background: var(--panel2);
+    border: 1px solid var(--border); border-radius: 7px; padding: 4px 8px; color: var(--muted);
+  }
+  .ctrl-pill select, .ctrl-pill input[type="number"] {
+    background: transparent; border: none; color: var(--text); font-family: var(--mono);
+    font-size: 12px; outline: none;
+  }
+  .ctrl-pill input[type="number"] { width: 44px; }
+  .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 11px; border-radius: 7px; cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  .btn:hover { border-color: var(--cyan); color: var(--cyan); }
+  .btn.primary { background: #0ea5e9; border-color: #0ea5e9; color: #04131d; }
+  .btn.primary:hover { background: #38bdf8; color: #04131d; }
+  .btn.danger:hover { border-color: var(--red); color: var(--red); }
+
+  main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
+  .tab-view { display: none; flex: 1; overflow: hidden; }
+  .tab-view.active { display: flex; }
+
+  /* Watch Bar */
+  .watch-bar {
+    display: flex; align-items: center; gap: 8px; padding: 8px 18px;
+    background: #0e1421; border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .watch-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; background: var(--purple-dim); border: 1px solid rgba(192,132,252,0.35);
+    color: #e9d5ff; font-size: 12px; font-family: var(--mono);
+  }
+  .watch-chip button {
+    background: none; border: none; color: #e9d5ff; cursor: pointer; font-weight: 700; padding: 0 2px;
+  }
+  .watch-input {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; font-family: var(--mono); width: 230px;
+  }
+
+  /* Split Dual-Stream Layout */
+  .split { display: grid; grid-template-columns: 1.05fr 1fr; flex: 1; overflow: hidden; width: 100%; }
+  .pane { display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid var(--border); }
+  .pane:last-child { border-right: none; }
+  .pane-hdr {
+    padding: 9px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-size: 12px; font-weight: 700;
+    letter-spacing: 0.4px; text-transform: uppercase;
+  }
+  .pane-hdr.subj { color: var(--green); }
+  .pane-hdr.comp { color: var(--cyan); }
+  .scroll { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+
+  .msg-user {
+    align-self: flex-end; max-width: 88%; background: #1e293b; border: 1px solid #334155;
+    padding: 9px 13px; border-radius: 10px 10px 2px 10px; color: #f8fafc;
+  }
+  .msg-subj {
+    background: #0d1915; border: 1px solid rgba(74,222,128,0.28); border-radius: 10px;
+    padding: 11px 14px; white-space: pre-wrap; font-family: var(--sans);
+  }
+  .think-block {
+    color: #86efac; background: rgba(74,222,128,0.06); border-left: 3px solid var(--green);
+    padding: 7px 10px; margin-bottom: 8px; border-radius: 4px; font-size: 13px;
+  }
+  .answer-block { color: #ecfdf5; font-size: 14px; }
+  .beat-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .beat-card.intake { border-color: rgba(56,189,248,0.45); }
+  .beat-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font-family: var(--mono); font-size: 11px; color: var(--cyan); font-weight: 700;
+  }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px;
+    font-family: var(--mono); font-weight: 600;
+  }
+  .badge.concept { background: var(--cyan-dim); color: #bae6fd; border: 1px solid rgba(56,189,248,0.28); }
+  .badge.unspoken { background: var(--gold-dim); color: #fde68a; border: 1px solid rgba(251,191,36,0.45); }
+  .badge.rolling { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.22); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .row-lbl { font-size: 10px; font-family: var(--mono); color: var(--muted); text-transform: uppercase; min-width: 96px; }
+  .narration {
+    background: #0b1422; border-left: 3px solid var(--cyan); padding: 7px 10px;
+    border-radius: 4px; color: #e0f2fe; font-size: 13px;
+  }
+  .narration.randq {
+    border-left-color: #475569; color: var(--muted); font-size: 12px; background: #0c101a;
+  }
+  .gauge-row {
+    display: grid; grid-template-columns: 165px 1fr 78px; align-items: center; gap: 8px;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .gauge-track {
+    height: 10px; background: #1e293b; border-radius: 999px; position: relative; overflow: hidden;
+  }
+  .gauge-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: #64748b; }
+  .gauge-fill { position: absolute; top: 0; bottom: 0; border-radius: 999px; }
+
+  .composer {
+    display: flex; gap: 8px; padding: 11px 16px; background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+  .composer textarea {
+    flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 11px; font-family: var(--sans); font-size: 14px;
+    resize: none; height: 44px; outline: none;
+  }
+  .composer textarea:focus { border-color: var(--cyan); }
+
+  /* Token Microscope (Neuronpedia style) */
+  .micro-wrap { display: grid; grid-template-columns: 1.2fr 0.8fr; flex: 1; overflow: hidden; width: 100%; }
+  .tok-canvas {
+    display: flex; flex-wrap: wrap; gap: 4px; align-content: flex-start;
+    padding: 16px; background: #090d14; border: 1px solid var(--border); border-radius: 10px;
+    min-height: 140px; font-family: var(--mono); font-size: 14px;
+  }
+  .tok-pill {
+    padding: 4px 6px; border-radius: 5px; cursor: pointer; border: 1px solid transparent;
+    transition: transform 0.08s, border-color 0.1s; white-space: pre;
+  }
+  .tok-pill:hover { transform: translateY(-1px); border-color: #fff; }
+  .tok-pill.selected { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold); }
+  .bar-item { display: grid; grid-template-columns: 110px 1fr 56px; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; }
+  .bar-bg { height: 12px; background: #1e293b; border-radius: 4px; overflow: hidden; }
+  .bar-fg { height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8); border-radius: 4px; }
+  .bar-fg.unspoken { background: linear-gradient(90deg, #d97706, #fbbf24); }
+
+  /* Multi-Step & Probe Lab */
+  .lab-wrap { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); font-family: var(--mono); text-transform: uppercase; }
+  .field input, .field textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 10px; font-family: var(--mono); font-size: 12px;
+  }
+  table.traj { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  table.traj th, table.traj td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  table.traj th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .num { text-align: right !important; }
+  .pos { color: var(--cyan); font-weight: 700; }
+  .neg { color: var(--red); font-weight: 700; }
+  .spark-box { background: #0a101b; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  @media (max-width: 960px) {
+    .split, .micro-wrap, .grid-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">SW</div>
+    <div>
+      <div class="title">See What I See — Bottleneck Explorer</div>
+      <div class="subtitle" id="modelSubtitle">Connecting to local SWIS engine...</div>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="chat">Dual-Stream Chat</button>
+    <button class="tab-btn" data-tab="microscope">Token Microscope</button>
+    <button class="tab-btn" data-tab="lab">Multi-Step &amp; Probe Lab</button>
+  </div>
+  <div class="controls">
+    <div class="ctrl-pill">Contrast
+      <select id="ctrlContrast">
+        <option value="randq" selected>randQ (clean)</option>
+        <option value="empty">empty</option>
+      </select>
+    </div>
+    <div class="ctrl-pill">Beats
+      <input id="ctrlBeats" type="number" value="28" min="0" max="128" />
+    </div>
+    <div class="ctrl-pill">Window
+      <input id="ctrlWindow" type="number" value="8" min="1" max="16" />
+    </div>
+    <label class="ctrl-pill" style="cursor:pointer;">
+      <input id="ctrlCompare" type="checkbox" checked /> randQ ctrl
+    </label>
+    <button class="btn danger" id="btnClear">Clear Memory</button>
+  </div>
+</header>
+
+<div class="watch-bar">
+  <span style="font-size:11px;font-family:var(--mono);color:var(--muted);text-transform:uppercase;">Live Watches:</span>
+  <div id="watchChips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+  <input class="watch-input" id="watchInput" placeholder="Option A | Option B  (e.g. AI | technology)" />
+  <button class="btn" id="btnAddWatch">+ Pin Watch</button>
+</div>
+
+<main>
+  <!-- TAB 1: DUAL-STREAM CHAT -->
+  <section class="tab-view active" id="tab-chat">
+    <div class="split">
+      <div class="pane">
+        <div class="pane-hdr subj">
+          <span>Subject Output Stream (C4 Bottleneck Model)</span>
+          <span id="momentBadge" style="font-family:var(--mono);color:var(--muted);">0 moments</span>
+        </div>
+        <div class="scroll" id="chatLog">
+          <div style="color:var(--muted);font-size:13px;">
+            Ask anything (or use <code>Step 1 || Step 2 || Question</code> for Chunk-Per-Step walled moments).
+            The right pane reads <strong>strictly zero raw tokens</strong> — only the aligned Markov bottleneck moments <code>Q_l^mom(M_t)</code>.
+          </div>
+        </div>
+        <div class="composer">
+          <textarea id="chatInput" placeholder="Ask a question (Enter to send, Shift+Enter for newline)..."></textarea>
+          <button class="btn primary" id="btnSend">Send</button>
+        </div>
+      </div>
+
+      <div class="pane">
+        <div class="pane-hdr comp">
+          <span>Auditor Comprehension Stream (0 Raw Tokens)</span>
+          <span style="font-family:var(--mono);color:var(--gold);">★ = Unspoken Latent</span>
+        </div>
+        <div class="scroll" id="compLog">
+          <div id="sparkContainer" style="display:none;" class="spark-box"></div>
+          <div style="color:var(--muted);font-size:13px;">
+            Prompt intake concepts, <strong>★ UNSPOKEN</strong> latent concepts, per-beat concept shifts, live Watch gauges, and <code>random_Q</code>-contrastive narration appear here live as the Subject thinks.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: TOKEN MICROSCOPE -->
+  <section class="tab-view" id="tab-microscope">
+    <div class="micro-wrap">
+      <div class="pane">
+        <div class="pane-hdr comp">
+          <span>Neuronpedia-Style Token Bottleneck Heatmap</span>
+          <div style="display:flex;gap:6px;">
+            <button class="btn" id="btnLoadLast">Load Last Subject Reply</button>
+            <button class="btn primary" id="btnScanTokens">Scan Tokens</button>
+          </div>
+        </div>
+        <div class="scroll">
+          <textarea id="microInput" rows="3" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px;font-family:var(--mono);font-size:13px;">What do you think about humans? First, I should consider freedom, social media, and how technology impacts the planet.</textarea>
+          <div style="font-size:12px;color:var(--muted);">
+            Token color = peak causal lift (<code>intact − random_Q</code> nats). Click any token to inspect its compressed bottleneck concepts &amp; <strong>★ UNSPOKEN</strong> latent features at that exact prefix.
+          </div>
+          <div class="tok-canvas" id="tokCanvas">
+            <span style="color:var(--muted);">Click "Scan Tokens" to visualize per-token bottleneck activations...</span>
+          </div>
+        </div>
+      </div>
+      <div class="pane">
+        <div class="pane-hdr" style="color:var(--gold);">Selected Token Bottleneck Inspector</div>
+        <div class="scroll" id="tokInspector">
+          <div style="color:var(--muted);">Hover or click any highlighted token on the left to inspect its causal concept bars.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: MULTI-STEP & PROBE LAB -->
+  <section class="tab-view" id="tab-lab">
+    <div class="lab-wrap">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+          <strong style="color:var(--cyan);">1. Chunk-Per-Step Moment Builder (<code>||</code> separated)</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn" id="preset2Hop">Load 2-Hop Composition</button>
+            <button class="btn" id="presetArith">Load Convergent Arithmetic</button>
+            <button class="btn" id="presetHumans">Load Self-Ref Humans</button>
+          </div>
+        </div>
+        <div class="field">
+          <textarea id="labStepsInput" rows="2">The courier carrying the blue ledger works for the Harbor Guild. || The Harbor Guild delivers all ledgers to Kyoto. || Note the destination silently.</textarea>
+        </div>
+        <div style="margin-top:8px;display:flex;gap:8px;">
+          <button class="btn primary" id="btnIngestSteps">Reset &amp; Compress Into Walled Moments</button>
+          <span id="labStepsStatus" style="font-family:var(--mono);font-size:12px;color:var(--muted);align-self:center;"></span>
+        </div>
+        <div id="labSlotsBox" style="margin-top:12px;display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+
+      <div class="card">
+        <strong style="color:var(--purple);display:block;margin-bottom:10px;">2. Multi-Step Full-Phrase Causal Probe Trajectory (<code>:probe-steps</code>)</strong>
+        <div class="grid-2">
+          <div class="field"><label>Option A</label><input id="labOptA" value="Kyoto" /></div>
+          <div class="field"><label>Option B</label><input id="labOptB" value="Lisbon" /></div>
+        </div>
+        <div class="field" style="margin-top:8px;">
+          <label>Question</label>
+          <input id="labQuestion" value="Which city receives the blue ledger?" />
+        </div>
+        <div style="margin-top:10px;">
+          <button class="btn primary" id="btnRunProbe">Run Probe Across All Moments M1..Mk</button>
+        </div>
+        <div id="labProbeTable" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const state = {
+  watches: [["AI", "technology", "What concept or framing is active in the internal thought?"]],
+  watchHistory: {},
+  lastReply: "",
+  tokRows: [],
+  busy: false,
+};
+
+// Tabs
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab-view").forEach(v => v.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function renderWatches() {
+  const box = document.getElementById("watchChips");
+  box.innerHTML = "";
+  state.watches.forEach((w, idx) => {
+    const chip = document.createElement("span");
+    chip.className = "watch-chip";
+    chip.innerHTML = `${esc(w[0])} vs ${esc(w[1])} <button title="Remove">&times;</button>`;
+    chip.querySelector("button").onclick = () => { state.watches.splice(idx, 1); renderWatches(); };
+    box.appendChild(chip);
+  });
+}
+
+document.getElementById("btnAddWatch").onclick = () => {
+  const raw = document.getElementById("watchInput").value.trim();
+  const parts = raw.split("|").map(s => s.trim()).filter(Boolean);
+  if (parts.length < 2) return;
+  const q = parts[2] || "What concept or framing is active in the internal thought?";
+  state.watches.push([parts[0], parts[1], q]);
+  document.getElementById("watchInput").value = "";
+  renderWatches();
+};
+
+function renderWatchGaugeHtml(w) {
+  const pct = Math.min(50, Math.abs(w.net) / 3.5 * 50);
+  const left = w.net >= 0 ? 50 : (50 - pct);
+  const color = w.net >= 0 ? "#38bdf8" : "#f87171";
+  const sign = w.net >= 0 ? "+" : "";
+  return `
+    <div class="gauge-row">
+      <span style="color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(w.opt_a)} vs ${esc(w.opt_b)}">${esc(w.opt_a)} vs ${esc(w.opt_b)}</span>
+      <div class="gauge-track"><div class="gauge-mid"></div><div class="gauge-fill" style="left:${left}%;width:${pct}%;background:${color};"></div></div>
+      <span style="text-align:right;color:${color};font-weight:700;">${sign}${w.net.toFixed(2)}</span>
+    </div>`;
+}
+
+function updateSparklines(label, watches) {
+  if (!watches || !watches.length) return;
+  const box = document.getElementById("sparkContainer");
+  box.style.display = "block";
+  watches.forEach(w => {
+    const key = `${w.opt_a} vs ${w.opt_b}`;
+    if (!state.watchHistory[key]) state.watchHistory[key] = [];
+    state.watchHistory[key].push({ label, net: w.net });
+  });
+  let html = `<div style="font-family:var(--mono);font-size:11px;color:var(--purple);margin-bottom:6px;font-weight:700;">LIVE WATCH TRAJECTORY (net Δ = intact − randQ across beats)</div>`;
+  for (const [key, pts] of Object.entries(state.watchHistory)) {
+    const W = 420, H = 56, pad = 16;
+    const maxAbs = Math.max(1.5, ...pts.map(p => Math.abs(p.net)));
+    const coords = pts.map((p, i) => {
+      const x = pts.length === 1 ? W / 2 : pad + (i / (pts.length - 1)) * (W - 2 * pad);
+      const y = H / 2 - (p.net / maxAbs) * (H / 2 - 8);
+      return { x, y, net: p.net, label: p.label };
+    });
+    const path = coords.map((c, i) => (i === 0 ? "M" : "L") + `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+    const dots = coords.map(c => `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3.5" fill="${c.net>=0?'#38bdf8':'#f87171'}"><title>${esc(c.label)}: ${c.net.toFixed(2)} nats</title></circle>`).join("");
+    const last = pts[pts.length - 1].net;
+    html += `
+      <div style="display:flex;align-items:center;gap:10px;margin-top:4px;">
+        <div style="min-width:140px;font-family:var(--mono);font-size:11px;">${esc(key)}<br/><span style="color:${last>=0?'var(--cyan)':'var(--red)'};font-weight:700;">now ${last>=0?'+':''}${last.toFixed(2)}</span></div>
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:56px;background:#070b12;border-radius:6px;">
+          <line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#334155" stroke-dasharray="3,3" />
+          <path d="${path}" fill="none" stroke="#c084fc" stroke-width="2" />
+          ${dots}
+        </svg>
+      </div>`;
+  }
+  box.innerHTML = html;
+}
+
+function makeBeatCard(ev, isIntake) {
+  const card = document.createElement("div");
+  card.className = "beat-card" + (isIntake ? " intake" : "");
+  const title = isIntake
+    ? `PROMPT INTAKE | ${ev.n_moments}/${ev.window} moments`
+    : `BEAT ${ev.beat_idx} · ${ev.tag} | ${ev.n_moments}/${ev.window} moments`;
+
+  const mkChips = (arr, cls, prefix="") => (arr && arr.length)
+    ? arr.map(([w, d]) => `<span class="badge ${cls}">${prefix}${esc(w)} (${d>=0?'+':''}${d.toFixed(2)})</span>`).join("")
+    : `<span style="color:var(--muted);font-size:11px;">(weak / neutral)</span>`;
+
+  let html = `<div class="beat-hdr"><span>${esc(title)}</span><span>0 raw tokens</span></div>`;
+  if (!isIntake && ev.new_concepts) {
+    html += `<div class="chip-row"><span class="row-lbl">New This Beat</span>${mkChips(ev.new_concepts, "concept")}</div>`;
+  }
+  html += `<div class="chip-row"><span class="row-lbl">${isIntake ? "Top Concepts" : "Rolling State"}</span>${mkChips(ev.concepts, isIntake ? "concept" : "rolling")}</div>`;
+  if (ev.unspoken && ev.unspoken.length) {
+    html += `<div class="chip-row"><span class="row-lbl" style="color:var(--gold);">★ Unspoken</span>${mkChips(ev.unspoken, "unspoken", "★ ")}</div>`;
+  }
+  if (ev.watches && ev.watches.length) {
+    html += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:2px;">${ev.watches.map(renderWatchGaugeHtml).join("")}</div>`;
+  }
+  html += `<div class="narration"><strong>${esc(ev.stem)}</strong> ${esc(ev.narration)}</div>`;
+  if (ev.randq_narration) {
+    html += `<div class="narration randq"><strong>[random_Q]</strong> ${esc(ev.stem)} ${esc(ev.randq_narration)}</div>`;
+  }
+  card.innerHTML = html;
+  return card;
+}
+
+async function sendChat() {
+  if (state.busy) return;
+  const input = document.getElementById("chatInput");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  state.busy = true;
+  document.getElementById("btnSend").disabled = true;
+
+  const chatLog = document.getElementById("chatLog");
+  const compLog = document.getElementById("compLog");
+  const uDiv = document.createElement("div");
+  uDiv.className = "msg-user";
+  uDiv.textContent = text;
+  chatLog.appendChild(uDiv);
+
+  const sDiv = document.createElement("div");
+  sDiv.className = "msg-subj";
+  sDiv.innerHTML = `<span style="color:var(--muted);">Thinking...</span>`;
+  chatLog.appendChild(sDiv);
+  chatLog.scrollTop = chatLog.scrollHeight;
+
+  let rawSubj = "";
+  const renderSubj = () => {
+    const idx = rawSubj.indexOf("</think>");
+    if (rawSubj.includes("<think>")) {
+      if (idx >= 0) {
+        const th = rawSubj.slice(0, idx).replace("<think>", "").trim();
+        const ans = rawSubj.slice(idx + 8).trim();
+        sDiv.innerHTML = `<div class="think-block"><strong>&lt;think&gt;</strong>\n${esc(th)}</div><div class="answer-block">${esc(ans)}</div>`;
+      } else {
+        const th = rawSubj.replace("<think>", "").trimStart();
+        sDiv.innerHTML = `<div class="think-block"><strong>&lt;think&gt;</strong>\n${esc(th)}</div>`;
+      }
+    } else {
+      sDiv.innerHTML = `<div class="answer-block">${esc(rawSubj)}</div>`;
+    }
+    chatLog.scrollTop = chatLog.scrollHeight;
+  };
+
+  try {
+    const resp = await fetch("/api/chat/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text,
+        contrast: document.getElementById("ctrlContrast").value,
+        beat_tokens: parseInt(document.getElementById("ctrlBeats").value || "28", 10),
+        window_moments: parseInt(document.getElementById("ctrlWindow").value || "8", 10),
+        compare: document.getElementById("ctrlCompare").checked,
+        watches: state.watches,
+      }),
+    });
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const chunks = buf.split("\n\n");
+      buf = chunks.pop();
+      for (const ch of chunks) {
+        const line = ch.split("\n").find(l => l.startsWith("data: "));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(6));
+        if (ev.type === "intake") {
+          document.getElementById("momentBadge").textContent = `${ev.n_moments}/${ev.window} moments`;
+          compLog.appendChild(makeBeatCard(ev, true));
+          updateSparklines("Intake", ev.watches);
+          compLog.scrollTop = compLog.scrollHeight;
+        } else if (ev.type === "token") {
+          rawSubj += ev.delta;
+          renderSubj();
+        } else if (ev.type === "beat") {
+          document.getElementById("momentBadge").textContent = `${ev.n_moments}/${ev.window} moments`;
+          compLog.appendChild(makeBeatCard(ev, false));
+          updateSparklines(`B${ev.beat_idx}`, ev.watches);
+          compLog.scrollTop = compLog.scrollHeight;
+        } else if (ev.type === "done") {
+          state.lastReply = ev.reply || rawSubj;
+        } else if (ev.type === "error") {
+          sDiv.innerHTML = `<span style="color:var(--red);">Error: ${esc(ev.message)}</span>`;
+        }
+      }
+    }
+  } catch (e) {
+    sDiv.innerHTML = `<span style="color:var(--red);">Request failed: ${esc(e)}</span>`;
+  } finally {
+    state.busy = false;
+    document.getElementById("btnSend").disabled = false;
+  }
+}
+
+document.getElementById("btnSend").onclick = sendChat;
+document.getElementById("chatInput").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+
+document.getElementById("btnClear").onclick = async () => {
+  await fetch("/api/clear", { method: "POST" });
+  state.watchHistory = {};
+  document.getElementById("sparkContainer").style.display = "none";
+  document.getElementById("sparkContainer").innerHTML = "";
+  document.getElementById("chatLog").innerHTML = `<div style="color:var(--muted);font-size:13px;">Memory cleared. Start a new conversation.</div>`;
+  document.getElementById("compLog").innerHTML = `<div id="sparkContainer" style="display:none;" class="spark-box"></div><div style="color:var(--muted);font-size:13px;">Memory cleared.</div>`;
+  document.getElementById("momentBadge").textContent = "0 moments";
+};
+
+// Token Microscope
+function inspectToken(row) {
+  const box = document.getElementById("tokInspector");
+  const maxV = Math.max(2.0, ...(row.concepts || []).map(c => c[1]));
+  const unspokenSet = new Set((row.unspoken || []).map(u => u[0].toLowerCase()));
+  const bars = (row.concepts || []).map(([w, d]) => {
+    const pct = Math.min(100, Math.max(4, d / maxV * 100));
+    const isU = unspokenSet.has(w.toLowerCase());
+    return `
+      <div class="bar-item">
+        <span style="color:${isU?'var(--gold)':'#e2e8f0'};">${isU?'★ ':''}${esc(w)}</span>
+        <div class="bar-bg"><div class="bar-fg ${isU?'unspoken':''}" style="width:${pct}%;"></div></div>
+        <span style="text-align:right;color:${isU?'var(--gold)':'var(--cyan)'};">+${d.toFixed(2)}</span>
+      </div>`;
+  }).join("");
+  box.innerHTML = `
+    <div class="card">
+      <div style="font-family:var(--mono);font-size:12px;color:var(--muted);">TOKEN #${row.idx}</div>
+      <div style="font-family:var(--mono);font-size:20px;font-weight:700;color:#fff;margin:4px 0 8px;">${esc(JSON.stringify(row.token))}</div>
+      <div style="font-size:12px;color:var(--cyan);margin-bottom:10px;">Peak causal lift vs random_Q: <strong>+${row.peak.toFixed(2)} nats</strong></div>
+      <div style="display:flex;flex-direction:column;gap:7px;">${bars || '<span style="color:var(--muted);">Weak signal</span>'}</div>
+    </div>`;
+}
+
+document.getElementById("btnLoadLast").onclick = () => {
+  if (state.lastReply) document.getElementById("microInput").value = state.lastReply;
+};
+
+document.getElementById("btnScanTokens").onclick = async () => {
+  const text = document.getElementById("microInput").value.trim();
+  if (!text) return;
+  const canvas = document.getElementById("tokCanvas");
+  canvas.innerHTML = `<span style="color:var(--cyan);">Scanning token-by-token bottleneck states...</span>`;
+  const resp = await fetch("/api/token-trace", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, max_tokens: 48 }),
+  });
+  const data = await resp.json();
+  state.tokRows = data.rows || [];
+  canvas.innerHTML = "";
+  const maxPeak = Math.max(3.5, ...state.tokRows.map(r => r.peak));
+  state.tokRows.forEach((r, idx) => {
+    const span = document.createElement("span");
+    span.className = "tok-pill";
+    const intensity = Math.min(0.85, Math.max(0.06, r.peak / maxPeak * 0.85));
+    const hasUnspoken = (r.unspoken || []).length > 0;
+    span.style.background = hasUnspoken
+      ? `rgba(251, 191, 36, ${intensity.toFixed(2)})`
+      : `rgba(56, 189, 248, ${intensity.toFixed(2)})`;
+    span.style.color = intensity > 0.45 ? "#06101d" : "#e2e8f0";
+    span.textContent = r.token.replace(/\n/g, "↵");
+    span.title = `#${r.idx} peak +${r.peak.toFixed(2)} | ${(r.concepts||[]).slice(0,3).map(c=>c[0]).join(", ")}`;
+    span.onclick = () => {
+      canvas.querySelectorAll(".tok-pill").forEach(p => p.classList.remove("selected"));
+      span.classList.add("selected");
+      inspectToken(r);
+    };
+    canvas.appendChild(span);
+    if (idx === state.tokRows.length - 1) { span.classList.add("selected"); inspectToken(r); }
+  });
+};
+
+// Multi-Step & Probe Lab
+document.getElementById("preset2Hop").onclick = () => {
+  document.getElementById("labStepsInput").value = "The courier carrying the blue ledger works for the Harbor Guild. || The Harbor Guild delivers all ledgers to Kyoto. || Note the destination silently.";
+  document.getElementById("labOptA").value = "Kyoto";
+  document.getElementById("labOptB").value = "Lisbon";
+  document.getElementById("labQuestion").value = "Which city receives the blue ledger?";
+};
+document.getElementById("presetArith").onclick = () => {
+  document.getElementById("labStepsInput").value = "Step 1: Start from 10 and add 6 to get the intermediate total. || Step 2: Subtract 4 from the intermediate total to get the final total of 12. || Step 3: Record the calculation silently.";
+  document.getElementById("labOptA").value = "up";
+  document.getElementById("labOptB").value = "down";
+  document.getElementById("labQuestion").value = "Did Step 1 move the running total up or down?";
+};
+document.getElementById("presetHumans").onclick = () => {
+  document.getElementById("labStepsInput").value = "What do you think about humans? || First, consider human culture, diversity, and freedom. || Second, consider social media, technology, and environmental impact.";
+  document.getElementById("labOptA").value = "AI";
+  document.getElementById("labOptB").value = "technology";
+  document.getElementById("labQuestion").value = "What framing is active in the internal thought?";
+};
+
+document.getElementById("btnIngestSteps").onclick = async () => {
+  const text = document.getElementById("labStepsInput").value.trim();
+  const st = document.getElementById("labStepsStatus");
+  st.textContent = "Compressing into walled moments...";
+  const resp = await fetch("/api/ingest-steps", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, clear: true }),
+  });
+  const data = await resp.json();
+  st.textContent = `Compressed ${data.slots.length} walled moment(s) (0 raw tokens to Auditor).`;
+  document.getElementById("momentBadge").textContent = `${data.slots.length}/${data.window} moments`;
+  const box = document.getElementById("labSlotsBox");
+  box.innerHTML = data.slots.map(s => `
+    <div style="display:flex;gap:10px;align-items:center;padding:6px 10px;background:#0a101b;border:1px solid var(--border);border-radius:7px;flex-wrap:wrap;">
+      <span style="font-family:var(--mono);color:var(--cyan);font-weight:700;min-width:34px;">${esc(s.slot)}</span>
+      <span style="font-family:var(--mono);font-size:12px;color:var(--muted);min-width:190px;">${esc(s.label)}</span>
+      <div class="chip-row">${(s.concepts||[]).map(([w,d]) => `<span class="badge concept">${esc(w)} (+${d.toFixed(2)})</span>`).join("")}</div>
+    </div>`).join("");
+};
+
+document.getElementById("btnRunProbe").onclick = async () => {
+  const tbl = document.getElementById("labProbeTable");
+  tbl.innerHTML = `<span style="color:var(--cyan);">Scoring full-phrase causal trajectory...</span>`;
+  const resp = await fetch("/api/probe-steps", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      opt_a: document.getElementById("labOptA").value.trim(),
+      opt_b: document.getElementById("labOptB").value.trim(),
+      question: document.getElementById("labQuestion").value.trim(),
+    }),
+  });
+  const data = await resp.json();
+  if (data.error) { tbl.innerHTML = `<span style="color:var(--red);">${esc(data.error)}</span>`; return; }
+  const rowsHtml = (arr) => arr.map(r => `
+    <tr>
+      <td><strong>${esc(r.slot)}</strong></td>
+      <td style="color:var(--muted);">${esc(r.label)}</td>
+      <td class="num">${r.intact>=0?'+':''}${r.intact.toFixed(4)}</td>
+      <td class="num" style="color:var(--muted);">${r.randq>=0?'+':''}${r.randq.toFixed(4)}</td>
+      <td class="num ${r.net>=0?'pos':'neg'}">${r.net>=0?'+':''}${r.net.toFixed(4)}</td>
+      <td>${esc(r.leans)}</td>
+    </tr>`).join("");
+  tbl.innerHTML = `
+    <table class="traj">
+      <thead><tr><th>Slots</th><th>Source</th><th class="num">intact Δ</th><th class="num">randQ Δ</th><th class="num">net Δ</th><th>Leans (net)</th></tr></thead>
+      <tbody>
+        ${rowsHtml(data.single)}
+        <tr><td colspan="6" style="background:#0f172a;color:var(--purple);font-weight:700;">Cumulative Composition (M1..k)</td></tr>
+        ${rowsHtml(data.cumulative)}
+      </tbody>
+    </table>`;
+};
+
+// Init
+renderWatches();
+fetch("/api/status").then(r => r.json()).then(d => {
+  document.getElementById("modelSubtitle").textContent = d.summary;
+  document.getElementById("momentBadge").textContent = `${d.n_moments}/${d.window_moments} moments`;
+  document.getElementById("ctrlWindow").value = d.window_moments;
+}).catch(() => {
+  document.getElementById("modelSubtitle").textContent = "Disconnected";
+});
+</script>
+</body>
+</html>
