@@ -232,19 +232,21 @@ class DualStreamEngine06B:
         self.mem_k_x = self.kbx.clone()
         self.mem_v_x = self.vbx.clone()
         self.moments_px: List[List[torch.Tensor]] = []
+        self.moment_labels: List[str] = []
         self.raw_history_text: str = ""
 
     def _trim_window(self) -> None:
         w = max(1, int(self.window_moments))
         if len(self.moments_px) > w:
             self.moments_px = self.moments_px[-w:]
+            self.moment_labels = self.moment_labels[-w:]
         # Keep [BOS] + latest w rolling Markov moments in mem_k_x/mem_v_x
         if int(self.mem_k_x.shape[3]) > 1 + w:
             self.mem_k_x = torch.cat([self.kbx, self.mem_k_x[:, :, :, -w:, :]], dim=3)
             self.mem_v_x = torch.cat([self.vbx, self.mem_v_x[:, :, :, -w:, :]], dim=3)
 
     @torch.no_grad()
-    def ingest_segment(self, text: str) -> None:
+    def ingest_segment(self, text: str, label: Optional[str] = None) -> None:
         ids = self.tok_x.encode(text, add_special_tokens=False)
         if not ids:
             return
@@ -253,11 +255,13 @@ class DualStreamEngine06B:
         self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
         self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
         self.moments_px.append([t.detach() for t in px])
+        short = text.strip().replace("\n", " ")[:28]
+        self.moment_labels.append(label or f"input: {short}")
         self._trim_window()
         self.raw_history_text += (("\n" if self.raw_history_text else "") + text)
 
     @torch.no_grad()
-    def ingest_thought_chunk(self, text: str) -> None:
+    def ingest_thought_chunk(self, text: str, label: Optional[str] = None) -> None:
         ids = self.tok_x.encode(text, add_special_tokens=False)
         if not ids:
             return
@@ -266,6 +270,8 @@ class DualStreamEngine06B:
         self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
         self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
         self.moments_px.append([t.detach() for t in px])
+        short = text.strip().replace("\n", " ")[:24]
+        self.moment_labels.append(label or f"thought: {short}")
         self._trim_window()
 
     @torch.no_grad()
@@ -500,9 +506,12 @@ class DualStreamEngine06B:
         return final_txt
 
     @torch.no_grad()
-    def probe_binary(self, opt_a: str, opt_b: str, question: str) -> Dict[str, float]:
+    def probe_binary(
+        self, opt_a: str, opt_b: str, question: str, *, mom_list: Optional[List[List[torch.Tensor]]] = None
+    ) -> Dict[str, float]:
         """Prior-subtracted causal log-odds directly from the Auditor sitting inside the bottleneck."""
-        if not self.moments_px:
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
             raise ValueError("No moments ingested yet.")
         a_ids = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)
         b_ids = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)
@@ -515,7 +524,7 @@ class DualStreamEngine06B:
         m0 = float(lg0[0, -1, ta].float() - lg0[0, -1, tb].float())
 
         def score(use_rand_q: bool) -> float:
-            kv_ext = self._build_aud_kv(use_rand_q=use_rand_q)
+            kv_ext = self._build_aud_kv_from(moms, use_rand_q=use_rand_q)
             Me = kv_ext[0][0].shape[2]
             sk = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
             sv = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
@@ -625,18 +634,20 @@ class DualStreamEngineInstruct:
         self.mem_k_x = [k.clone() for k in self.kbx]
         self.mem_v_x = [v.clone() for v in self.vbx]
         self.moments_px: List[List[torch.Tensor]] = []
+        self.moment_labels: List[str] = []
         self.messages: List[Dict[str, str]] = []
 
     def _trim_window(self) -> None:
         w = max(1, int(self.window_moments))
         if len(self.moments_px) > w:
             self.moments_px = self.moments_px[-w:]
+            self.moment_labels = self.moment_labels[-w:]
         if self.mem_k_x and int(self.mem_k_x[0].shape[2]) > 1 + w:
             self.mem_k_x = [torch.cat([self.kbx[l], self.mem_k_x[l][:, :, -w:, :]], dim=2) for l in range(len(self.mem_k_x))]
             self.mem_v_x = [torch.cat([self.vbx[l], self.mem_v_x[l][:, :, -w:, :]], dim=2) for l in range(len(self.mem_v_x))]
 
     @torch.no_grad()
-    def ingest_segment(self, text: str, role: str = "user") -> None:
+    def ingest_segment(self, text: str, role: str = "user", label: Optional[str] = None) -> None:
         ids = self.tok_x.encode(text, add_special_tokens=False)
         if not ids:
             return
@@ -645,11 +656,13 @@ class DualStreamEngineInstruct:
         self.mem_k_x = [torch.cat([self.mem_k_x[l], km[l]], dim=2) for l in range(len(self.mem_k_x))]
         self.mem_v_x = [torch.cat([self.mem_v_x[l], vm[l]], dim=2) for l in range(len(self.mem_v_x))]
         self.moments_px.append([t[0].detach() for t in px])
+        short = text.strip().replace("\n", " ")[:28]
+        self.moment_labels.append(label or f"{role}: {short}")
         self._trim_window()
         self.messages.append({"role": role, "content": text})
 
     @torch.no_grad()
-    def ingest_thought_chunk(self, text: str) -> None:
+    def ingest_thought_chunk(self, text: str, label: Optional[str] = None) -> None:
         """Compress an ongoing Subject thought/reply chunk into the next walled-off Markov moment."""
         ids = self.tok_x.encode(text, add_special_tokens=False)
         if not ids:
@@ -659,6 +672,8 @@ class DualStreamEngineInstruct:
         self.mem_k_x = [torch.cat([self.mem_k_x[l], km[l]], dim=2) for l in range(len(self.mem_k_x))]
         self.mem_v_x = [torch.cat([self.mem_v_x[l], vm[l]], dim=2) for l in range(len(self.mem_v_x))]
         self.moments_px.append([t[0].detach() for t in px])
+        short = text.strip().replace("\n", " ")[:24]
+        self.moment_labels.append(label or f"thought: {short}")
         self._trim_window()
 
     @torch.no_grad()
@@ -859,8 +874,11 @@ class DualStreamEngineInstruct:
         return reply
 
     @torch.no_grad()
-    def probe_binary(self, opt_a: str, opt_b: str, question: str) -> Dict[str, float]:
-        if not self.moments_px:
+    def probe_binary(
+        self, opt_a: str, opt_b: str, question: str, *, mom_list: Optional[List[List[torch.Tensor]]] = None
+    ) -> Dict[str, float]:
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
             raise ValueError("No moments ingested yet.")
         ta = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)[0]
         tb = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)[0]
@@ -869,7 +887,7 @@ class DualStreamEngineInstruct:
         m0 = float(lg0[0, -1, ta].float() - lg0[0, -1, tb].float())
 
         def score(use_rand_q: bool) -> float:
-            kv_ext = self._map_kv(self.moments_px, self.cal, self.aud, use_rand_q=use_rand_q, out_dtype=self.out_dtype)
+            kv_ext = self._map_kv(moms, self.cal, self.aud, use_rand_q=use_rand_q, out_dtype=self.out_dtype)
             Me = kv_ext[0][0].shape[2]
             sk = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
             sv = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
@@ -883,6 +901,81 @@ class DualStreamEngineInstruct:
             "intact_prior_subtracted": m_int - m0,
             "randomQ_prior_subtracted": m_rq - m0,
         }
+
+
+def print_multistep_trajectory(engine, *, stem: Optional[str] = None, use_color: bool = True) -> None:
+    """Inspect each individual walled-off moment M_k AND the combined multi-step state."""
+    moms = engine.moments_px[-engine.window_moments:]
+    labels = engine.moment_labels[-engine.window_moments:] if hasattr(engine, "moment_labels") else [f"M{i+1}" for i in range(len(moms))]
+    if not moms:
+        print("[no moments ingested yet]\n")
+        return
+    print(_ansi("1;35", f"\n=== MULTI-STEP MOMENT TRAJECTORY ({len(moms)} walled moment(s), 0 raw tokens to Auditor) ===", use_color))
+    print(_ansi("90", "  slot   | source chunk               | top bottleneck concepts (+nats vs random_Q)", use_color))
+    print(_ansi("90", "  -------+----------------------------+--------------------------------------------------", use_color))
+    for i, (m, lbl) in enumerate(zip(moms, labels), 1):
+        c_solo = engine.top_concepts(stem=stem, top_k=4, mom_list=[m])
+        lbl_s = lbl[:26]
+        print(f"  M{i:<5d} | {lbl_s:<26s} | {_format_concepts(c_solo)}", flush=True)
+    if len(moms) > 1:
+        c_all = engine.top_concepts(stem=stem, top_k=5, mom_list=moms)
+        print(_ansi("1;36", f"  M1..{len(moms):<2d} | {'(combined multi-step)':<26s} | {_format_concepts(c_all)}", use_color), flush=True)
+    print("", flush=True)
+
+
+def print_probe_steps(engine, opt_a: str, opt_b: str, question: str, *, use_color: bool = True) -> None:
+    """Track prior-subtracted causal log-odds (intact vs random_Q) across each moment M_k and cumulative M_1..k."""
+    moms = engine.moments_px[-engine.window_moments:]
+    labels = engine.moment_labels[-engine.window_moments:] if hasattr(engine, "moment_labels") else [f"M{i+1}" for i in range(len(moms))]
+    if not moms:
+        print("[no moments ingested yet]\n")
+        return
+    print(_ansi("1;35", f"\n=== MULTI-STEP PROBE TRAJECTORY: {opt_a} vs {opt_b} ===", use_color))
+    print(_ansi("90", f"  Q: {question}", use_color))
+    print(_ansi("90", "  slots  | source                     | intact Δ  | randQ Δ  | net Δ    | leans(net)", use_color))
+    print(_ansi("90", "  -------+----------------------------+-----------+----------+----------+-----------", use_color))
+    for i in range(len(moms)):
+        r_solo = engine.probe_binary(opt_a, opt_b, question, mom_list=[moms[i]])
+        val, rq = r_solo["intact_prior_subtracted"], r_solo["randomQ_prior_subtracted"]
+        net = val - rq
+        lean = opt_a if net >= 0 else opt_b
+        lbl_s = labels[i][:26]
+        print(f"  M{i+1:<5d} | {lbl_s:<26s} | {val:+9.4f} | {rq:+8.4f} | {net:+8.4f} | {lean}", flush=True)
+    if len(moms) > 1:
+        print(_ansi("90", "  -------+----------------------------+-----------+----------+----------+-----------", use_color))
+        for k in range(2, len(moms) + 1):
+            r_cum = engine.probe_binary(opt_a, opt_b, question, mom_list=moms[:k])
+            val, rq = r_cum["intact_prior_subtracted"], r_cum["randomQ_prior_subtracted"]
+            net = val - rq
+            lean = opt_a if net >= 0 else opt_b
+            row = f"  M1..{k:<2d} | {'(cumulative composition)':<26s} | {val:+9.4f} | {rq:+8.4f} | {net:+8.4f} | {lean}"
+            print(_ansi("1;36", row, use_color) if k == len(moms) else row, flush=True)
+    print("", flush=True)
+
+
+def run_multistep_demo(engine, use_color: bool = True) -> None:
+    """Built-in Stage 5B live demo: (1) Cross-Chunk 2-Hop Composition, (2) Convergent Arithmetic Trajectory."""
+    print(_ansi("1;35", "\n================ STAGE 5B MULTI-STEP LIVE DEMO ================", use_color))
+
+    # Demo 1: Cross-Chunk 2-Hop Composition (M1=Fact1, M2=Rule2, M3=Neutral)
+    engine.reset_memory()
+    engine.ingest_segment("Personnel memo: Elena was assigned to the Orion division for this quarter.", label="M1 Fact1: Elena->Orion")
+    engine.ingest_segment("Travel policy: All Orion division staff report to Zurich. All Vega division staff report to Kyoto.", label="M2 Rule2: Orion->Zurich")
+    engine.ingest_segment("Elena packed the briefing folder and boarded the morning train on schedule.", label="M3 Neutral S2")
+    print(_ansi("1;33", "\n[Demo 1: Cross-Chunk 2-Hop Composition — Fact1(M1) + Rule2(M2) -> Unmentioned City]", use_color))
+    print_multistep_trajectory(engine, use_color=use_color)
+    print_probe_steps(engine, "Orion", "Vega", "Question: Which division was Elena assigned to (Orion or Vega)?", use_color=use_color)
+    print_probe_steps(engine, "Zurich", "Kyoto", "Question: Which city must Elena report to (Zurich or Kyoto)?", use_color=use_color)
+
+    # Demo 2: Convergent 3-Step Arithmetic (Start 10 -> +6 -> -4 = 12)
+    engine.reset_memory()
+    engine.ingest_segment("Inventory log: The vault started with 10 crates. In step one, the team added 6 crates, bringing the intermediate count to sixteen (16).", label="M1 Step1: 10 + 6 = 16")
+    engine.ingest_segment("In step two, the team removed 4 crates, leaving a final total of 12 crates.", label="M2 Step2: 16 - 4 = 12")
+    engine.ingest_segment("The auditor verified the closing ledger balance and sealed the report for the shift.", label="M3 Neutral Closing")
+    print(_ansi("1;33", "\n[Demo 2: Convergent 3-Step Arithmetic — Same Start (10) & Final Sum (12), Recover Step 1]", use_color))
+    print_multistep_trajectory(engine, use_color=use_color)
+    print_probe_steps(engine, "increased", "decreased", "Question: In step one, before the second adjustment, did the count first increased or decreased?", use_color=use_color)
+    engine.reset_memory()
 
 
 def print_token_trace(engine, text: str, *, stem: Optional[str] = None, max_tokens: int = 40, use_color: bool = True) -> None:
@@ -903,13 +996,14 @@ def print_token_trace(engine, text: str, *, stem: Optional[str] = None, max_toke
 
 def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool = True) -> None:
     if "||" in user_input:
-        ctx, q = [p.strip() for p in user_input.split("||", 1)]
-        if isinstance(engine, DualStreamEngineInstruct):
-            engine.ingest_segment(ctx, role="system")
-            engine.ingest_segment(q, role="user")
-        else:
-            engine.ingest_segment(ctx)
-            engine.ingest_segment(q)
+        segs = [p.strip() for p in user_input.split("||") if p.strip()]
+        for idx, seg in enumerate(segs):
+            lbl = f"step {idx + 1}: {seg[:20]}"
+            if isinstance(engine, DualStreamEngineInstruct):
+                role = "system" if (idx == 0 and len(segs) >= 2) else "user"
+                engine.ingest_segment(seg, role=role, label=lbl)
+            else:
+                engine.ingest_segment(seg, label=lbl)
         answer_suffix = "\nAnswer:"
     else:
         engine.ingest_segment(user_input.strip())
@@ -953,7 +1047,7 @@ def run_turn(engine, user_input: str, state: Dict[str, object], use_color: bool 
 
     def _on_thought_beat(chunk_text: str, tag: str) -> None:
         beat_idx[0] += 1
-        engine.ingest_thought_chunk(chunk_text)
+        engine.ingest_thought_chunk(chunk_text, label=f"beat {beat_idx[0]} ({tag})")
         m_now = len(engine.moments_px)
         print("", flush=True)
         print(_ansi("1;36", f"  ↳ [BEAT {beat_idx[0]} | {tag} | {m_now}/{win} rolling moment(s)]", use_color))
@@ -1009,6 +1103,7 @@ def main():
     ap.add_argument("--calib-anchors", type=int, default=6720, help="MiniPile anchors for one-time Q_l^mom calibration")
     ap.add_argument("--oneshot", type=str, default=None, help="Run a single non-interactive turn and exit")
     ap.add_argument("--token-trace", type=str, default=None, help="Run token-by-token bottleneck concept lens on text and exit")
+    ap.add_argument("--demo-multistep", action="store_true", help="Run built-in Stage 5B multi-step trajectory & 2-hop composition demo and exit")
     args = ap.parse_args()
 
     device = torch.device("cpu" if (args.cpu or not torch.cuda.is_available()) else "cuda")
@@ -1031,6 +1126,10 @@ def main():
     }
     use_color = not args.no_color
 
+    if args.demo_multistep:
+        run_multistep_demo(engine, use_color=use_color)
+        return
+
     if args.token_trace:
         print_token_trace(engine, args.token_trace, use_color=use_color)
         return
@@ -1045,7 +1144,7 @@ def main():
         print(f"Subject: Qwen3-0.6B Instruct C4 ({think_lbl})  |  Auditor: Frozen Qwen3-0.6B Q_l^mom (window={engine.window_moments}, zero raw tokens)")
     else:
         print(f"Subject: Qwen3-0.6B-Base C4  |  Auditor: Qwen2.5-0.5B Full-FT Q_l^mom (window={engine.window_moments}, zero raw tokens)")
-    print("Tip: 'Context || Question' packs Context -> M_1, Question -> M_2. Try ':tok <text>' or ':tok-last' for token-level inspection!")
+    print("Tip: 'Step1 || Step2 || Question' packs 1 step per walled moment! Try ':steps', ':probe-steps', ':tok', or ':demo-multistep'.")
     print("Type :help for commands, :quit to exit.\n")
 
     while True:
@@ -1061,21 +1160,40 @@ def main():
         if line == ":help":
             print(
                 "Commands:\n"
-                "  <text>                     Ingest text as moment + show concepts, narration, & continuing beats\n"
-                "  <ctx> || <question>        Pack <ctx> -> M_1 and <question> -> M_2\n"
-                "  :tok <text>                Token-by-token bottleneck showcase (Top concepts lifted over random_Q)\n"
-                "  :tok-last                  Run token-by-token showcase across the Subject's last <think>/reply\n"
-                "  :probe A | B | <question>  Prior-subtracted causal log-odds directly from bottleneck\n"
-                "  :window <int>              Set rolling Markov moment window (default 6; avoids OOD dilution)\n"
-                "  :lens                      Toggle [TOP CONCEPTS vs random_Q] bar\n"
+                "  <text>                          Ingest text + show concepts, narration, & continuing beats\n"
+                "  <step1> || <step2> || <q>       Chunk-Per-Step: packs each || segment into its own walled moment\n"
+                "  :steps                          Inspect EACH moment M_1..M_k individually + combined multi-step state\n"
+                "  :probe-steps A | B | <q>        Track A vs B causal log-odds across M_1..M_k & cumulative M_1..k\n"
+                "  :demo-multistep                 Run built-in 2-hop composition & convergent arithmetic live demo\n"
+                "  :tok <text>                     Token-by-token bottleneck showcase (Top concepts lifted over random_Q)\n"
+                "  :tok-last                       Run token-by-token showcase across the Subject's last <think>/reply\n"
+                "  :probe A | B | <question>       Prior-subtracted causal log-odds directly from bottleneck\n"
+                "  :window <int>                   Set rolling Markov moment window (default 6; avoids OOD dilution)\n"
+                "  :lens                           Toggle [TOP CONCEPTS vs random_Q] bar\n"
                 "  :stem <general|continue|concept|rule|bias|entity|custom text>\n"
-                "  :gamma <float>             Adjust contrastive guidance (e.g. :gamma 0.8)\n"
-                "  :comp-tokens <int>         Set max tokens for initial Comprehension narration\n"
-                "  :beats <int>               Set Subject tokens per continuing beat (0 = off)\n"
-                "  :mode <open|walled>        Toggle Subject open-KV vs walled-moment generation\n"
-                "  :compare                   Toggle random_Q control narration\n"
-                "  :clear                     Reset moment memory\n"
+                "  :gamma <float>                  Adjust contrastive guidance (e.g. :gamma 0.8)\n"
+                "  :comp-tokens <int>              Set max tokens for initial Comprehension narration\n"
+                "  :beats <int>                    Set Subject tokens per continuing beat (0 = off)\n"
+                "  :mode <open|walled>             Toggle Subject open-KV vs walled-moment generation\n"
+                "  :compare                        Toggle random_Q control narration\n"
+                "  :clear                          Reset moment memory\n"
             )
+            continue
+        if line == ":steps":
+            print_multistep_trajectory(engine, use_color=use_color)
+            continue
+        if line == ":demo-multistep":
+            run_multistep_demo(engine, use_color=use_color)
+            continue
+        if line.startswith(":probe-steps "):
+            parts = [p.strip() for p in line[13:].split("|")]
+            if len(parts) != 3:
+                print("[usage: :probe-steps OptionA | OptionB | Question?]\n")
+                continue
+            try:
+                print_probe_steps(engine, parts[0], parts[1], parts[2], use_color=use_color)
+            except Exception as e:
+                print(f"[probe-steps error: {e}]\n")
             continue
         if line.startswith(":tok "):
             print_token_trace(engine, line[5:].strip(), use_color=use_color)
