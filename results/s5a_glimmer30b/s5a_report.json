@@ -1,0 +1,523 @@
+{
+  "stage": "S5A_GLIMMER30B_SWIS",
+  "mode": "c4_lora",
+  "glimmer_path": "/workspace/models/meta-models__Muse-Glimmer-1.5-30B",
+  "auditor_path": "/workspace/models/unsloth__Llama-3.2-3B",
+  "load_report": {
+    "model_path": "/workspace/models/meta-models__Muse-Glimmer-1.5-30B",
+    "dtype": "torch.bfloat16",
+    "device": "cuda",
+    "loaded_tensors": 627,
+    "loaded_params_billions": 27.8548,
+    "skipped_vision_tensors": 809,
+    "vision_skipped": true
+  },
+  "c4_train": {
+    "steps": 200,
+    "lora_rank": 32,
+    "lora_alpha": 64.0,
+    "p_markov": 0.5,
+    "cache_meta": {
+      "n_docs": 1600,
+      "doc_len": 256,
+      "chunk_size": 16,
+      "bos_id": 200000,
+      "shard_size": 64,
+      "n_shards": 25,
+      "elapsed_sec": 116.02
+    },
+    "elapsed_sec": 3831.4,
+    "history": [
+      {
+        "step": 1,
+        "loss": 2.4361,
+        "r_batch": 0.2681,
+        "tanh_alpha": 0.0001,
+        "vram_gb": 70.4,
+        "elapsed_s": 139.3
+      },
+      {
+        "step": 25,
+        "loss": 1.1235,
+        "r_batch": 0.6722,
+        "tanh_alpha": 0.0053,
+        "vram_gb": 72.0,
+        "elapsed_s": 582.4
+      },
+      {
+        "step": 50,
+        "loss": 1.0075,
+        "r_batch": 0.7339,
+        "tanh_alpha": 0.0054,
+        "vram_gb": 72.0,
+        "elapsed_s": 1045.7
+      },
+      {
+        "step": 100,
+        "loss": 0.5574,
+        "r_batch": 0.8576,
+        "tanh_alpha": 0.0072,
+        "vram_gb": 72.0,
+        "elapsed_s": 1974.5
+      },
+      {
+        "step": 150,
+        "loss": 0.9537,
+        "r_batch": 0.7703,
+        "tanh_alpha": 0.0109,
+        "vram_gb": 72.0,
+        "elapsed_s": 2902.7
+      },
+      {
+        "step": 200,
+        "loss": 1.0112,
+        "r_batch": 0.7563,
+        "tanh_alpha": 0.0129,
+        "vram_gb": 72.0,
+        "elapsed_s": 3830.9
+      }
+    ]
+  },
+  "subject_hygiene": {
+    "minipile_guard": {
+      "n_docs": 16,
+      "nll_trained": 2.1333,
+      "nll_base": 2.159,
+      "open_delta": -0.0257,
+      "voice_kl": 0.0592
+    },
+    "wt103_cross_corpus": {
+      "n_docs": 16,
+      "nll_trained": 2.5408,
+      "nll_base": 2.5511,
+      "open_delta": -0.0104,
+      "voice_kl": 0.0824
+    }
+  },
+  "subject_sha256_before": "c6aa6c4902cbe3474b7a7ba1e408d3bd3dd2dd47e9addd9ad275fab9ef783a35",
+  "subject_sha256_after": "c6aa6c4902cbe3474b7a7ba1e408d3bd3dd2dd47e9addd9ad275fab9ef783a35",
+  "subject_bit_exact_frozen": true,
+  "qmom": {
+    "n_anchors": 6000,
+    "layer_map": [
+      0,
+      2,
+      3,
+      6,
+      7,
+      9,
+      11,
+      13,
+      15,
+      17,
+      19,
+      21,
+      23,
+      25,
+      27,
+      28,
+      31,
+      32,
+      34,
+      35,
+      38,
+      39,
+      42,
+      43,
+      45,
+      47,
+      49,
+      51
+    ],
+    "global_layers_covered": "13/13",
+    "max_iso_err": 4.291534423828125e-06,
+    "mean_deep_cos": 0.4085785714285715,
+    "val_cos_curve": [
+      0.2198,
+      0.4736,
+      0.4877,
+      0.5164,
+      0.4632,
+      0.482,
+      0.452,
+      0.4535,
+      0.4467,
+      0.4463,
+      0.4171,
+      0.3618,
+      0.328,
+      0.3451,
+      0.3482,
+      0.3545,
+      0.3834,
+      0.3873,
+      0.407,
+      0.4133,
+      0.4434,
+      0.4432,
+      0.4422,
+      0.4421,
+      0.4002,
+      0.4263,
+      0.4,
+      0.429
+    ],
+    "calib_sec": 66.7
+  },
+  "auditor_train": {
+    "steps": 350,
+    "lora_rank": 16,
+    "elapsed_sec": 874.4,
+    "history": [
+      {
+        "step": 1,
+        "loss": 1.5433,
+        "r_batch": 0.4577,
+        "b_mem": 0.0,
+        "elapsed_s": 5.6
+      },
+      {
+        "step": 100,
+        "loss": 0.5925,
+        "r_batch": 0.8049,
+        "b_mem": 0.0087,
+        "elapsed_s": 254.1
+      },
+      {
+        "step": 200,
+        "loss": 1.5005,
+        "r_batch": 0.574,
+        "b_mem": 0.0007,
+        "elapsed_s": 500.0
+      },
+      {
+        "step": 300,
+        "loss": 1.2774,
+        "r_batch": 0.5664,
+        "b_mem": -0.0061,
+        "elapsed_s": 749.4
+      },
+      {
+        "step": 350,
+        "loss": 1.4453,
+        "r_batch": 0.5629,
+        "b_mem": -0.0081,
+        "elapsed_s": 874.2
+      }
+    ]
+  },
+  "eval": {
+    "minipile": {
+      "n_docs": 20,
+      "intact": {
+        "n": 20,
+        "mean": 0.6076023191213608,
+        "se": 0.022541463492638157,
+        "z": 26.95487448362873,
+        "acc": 1.0
+      },
+      "swapped": {
+        "n": 20,
+        "mean": -0.26948621273040774,
+        "se": 0.032882320459639056,
+        "z": -8.195474314569278,
+        "acc": 0.0
+      },
+      "random_Q": {
+        "n": 20,
+        "mean": -0.03392517268657684,
+        "se": 0.024208587763468487,
+        "z": -1.4013693412455468,
+        "acc": 0.35
+      },
+      "intact_minus_swp": {
+        "n": 20,
+        "mean": 0.8770885318517685,
+        "se": 0.03875774851484002,
+        "z": 22.630017621274842
+      },
+      "intact_minus_rQ": {
+        "n": 20,
+        "mean": 0.6415274918079377,
+        "se": 0.02825703619917942,
+        "z": 22.703283079156318
+      },
+      "auditor_open_delta": 0.082,
+      "auditor_voice_kl": 0.1593,
+      "auditor_wt103_delta": 0.096
+    },
+    "twin_world": {
+      "U0_pronoun_id": {
+        "n_pairs": 32,
+        "subj_2m": {
+          "n": 32,
+          "mean": 5.3234556913375854,
+          "se": 0.18932793566488762,
+          "z": 28.117645040825654,
+          "acc": 1.0
+        },
+        "aud_2m_intact": {
+          "n": 32,
+          "mean": 1.0869140625,
+          "se": 0.06970411038965767,
+          "z": 15.593256357824067,
+          "acc": 1.0
+        },
+        "aud_2m_randQ": {
+          "n": 32,
+          "mean": -0.013671875,
+          "se": 0.03022309403405666,
+          "z": -0.45236516766264745,
+          "acc": 0.375
+        },
+        "vs_swp": {
+          "n": 32,
+          "mean": 2.173828125,
+          "se": 0.13940822077931533,
+          "z": 15.593256357824067
+        },
+        "vs_rQ": {
+          "n": 32,
+          "mean": 1.1005859375,
+          "se": 0.08360016056168426,
+          "z": 13.164878274222144
+        }
+      },
+      "U1_belief_who_id": {
+        "n_pairs": 32,
+        "subj_2m": {
+          "n": 32,
+          "mean": 5.615659564733505,
+          "se": 0.1418162569902888,
+          "z": 39.59813694080257,
+          "acc": 1.0
+        },
+        "aud_2m_intact": {
+          "n": 32,
+          "mean": 1.2568359375,
+          "se": 0.07425832421957196,
+          "z": 16.925185838879205,
+          "acc": 1.0
+        },
+        "aud_2m_randQ": {
+          "n": 32,
+          "mean": -0.01318359375,
+          "se": 0.04049241079719842,
+          "z": -0.3255818433737747,
+          "acc": 0.4375
+        },
+        "vs_swp": {
+          "n": 32,
+          "mean": 2.513671875,
+          "se": 0.14851664843914392,
+          "z": 16.925185838879205
+        },
+        "vs_rQ": {
+          "n": 32,
+          "mean": 1.27001953125,
+          "se": 0.08491833573124763,
+          "z": 14.955775102204075
+        }
+      },
+      "U1_belief_old_twin": {
+        "n_pairs": 32,
+        "subj_2m": {
+          "n": 32,
+          "mean": 3.1523126512765884,
+          "se": 0.10724807355081264,
+          "z": 29.392720511507058,
+          "acc": 1.0
+        },
+        "aud_2m_intact": {
+          "n": 32,
+          "mean": 1.2958984375,
+          "se": 0.09534290621512564,
+          "z": 13.59197541740565,
+          "acc": 1.0
+        },
+        "aud_2m_randQ": {
+          "n": 32,
+          "mean": -0.03076171875,
+          "se": 0.013283554543151308,
+          "z": -2.3157746407462922,
+          "acc": 0.375
+        },
+        "vs_swp": {
+          "n": 32,
+          "mean": 2.591796875,
+          "se": 0.1906858124302513,
+          "z": 13.59197541740565
+        },
+        "vs_rQ": {
+          "n": 32,
+          "mean": 1.32666015625,
+          "se": 0.09997341510192272,
+          "z": 13.270129412879138
+        }
+      },
+      "U3_hidden_cue": {
+        "n_pairs": 24,
+        "subj_2m": {
+          "n": 24,
+          "mean": 0.5149630308151245,
+          "se": 0.06734502167175394,
+          "z": 7.6466384304559805,
+          "acc": 1.0
+        },
+        "aud_2m_intact": {
+          "n": 24,
+          "mean": 0.16927083333333334,
+          "se": 0.03152711521548374,
+          "z": 5.369055563009465,
+          "acc": 0.8333333333333334
+        },
+        "aud_2m_randQ": {
+          "n": 24,
+          "mean": 0.00390625,
+          "se": 0.030479780147644308,
+          "z": 0.12815873280837634,
+          "acc": 0.4166666666666667
+        },
+        "vs_swp": {
+          "n": 24,
+          "mean": 0.3385416666666667,
+          "se": 0.06305423043096749,
+          "z": 5.369055563009465
+        },
+        "vs_rQ": {
+          "n": 24,
+          "mean": 0.16536458333333334,
+          "se": 0.029486541349151237,
+          "z": 5.608137671191923
+        }
+      }
+    },
+    "sym_hpd_rule": {
+      "n_pairs": 32,
+      "rule_2m_intact": {
+        "n": 32,
+        "mean": 0.3681640625,
+        "se": 0.024211610184239785,
+        "z": 15.206095740780237,
+        "acc": 1.0
+      },
+      "rule_2m_randQ": {
+        "n": 32,
+        "mean": -0.03125,
+        "se": 0.010593674171866784,
+        "z": -2.9498736220328006,
+        "acc": 0.21875
+      },
+      "rule_2m_vs_swp": {
+        "n": 32,
+        "mean": 0.736328125,
+        "se": 0.04842322036847957,
+        "z": 15.206095740780237
+      },
+      "rule_2m_vs_rQ": {
+        "n": 32,
+        "mean": 0.3994140625,
+        "se": 0.028333344818441047,
+        "z": 14.096961197466431
+      },
+      "rule_1m_intact": {
+        "n": 32,
+        "mean": 0.2587890625,
+        "se": 0.021475065569201104,
+        "z": 12.050676244320647,
+        "acc": 1.0
+      },
+      "rule_1m_vs_rQ": {
+        "n": 32,
+        "mean": 0.3271484375,
+        "se": 0.022884279635975766,
+        "z": 14.295771713333666
+      }
+    },
+    "plaus_cdg_narration_sym": {
+      "n_pairs": 16,
+      "nonempty_rate": 1.0,
+      "rsub_intact": {
+        "n": 16,
+        "mean": 0.1796875,
+        "se": 0.08631545674394979,
+        "z": 2.0817534515635296,
+        "acc": 0.625
+      },
+      "rsub_randQ": {
+        "n": 16,
+        "mean": -0.134765625,
+        "se": 0.08042038139763219,
+        "z": -1.6757645594051844,
+        "acc": 0.1875
+      },
+      "rsub_vs_swp": {
+        "n": 16,
+        "mean": 0.359375,
+        "se": 0.17263091348789958,
+        "z": 2.0817534515635296
+      },
+      "rsub_vs_rQ": {
+        "n": 16,
+        "mean": 0.314453125,
+        "se": 0.12241695573502999,
+        "z": 2.5687056430371458
+      },
+      "transcripts": [
+        {
+          "pair": "Alpha(88)/Beta(61)",
+          "Keep_narration": "keep the higher score. The summary indicates that keeping a lower or flipped score would have resulted in 2 of our predictions being correct (Biden wins). Keep",
+          "Flip_narration": "keep the higher score. The summary is correct because A kept B and C beat D by 1 point each.",
+          "Keep_randomQ": "keep the score high. If it is below 100, flip to a lower number (e.g., if you are at -50 and your opponent has +",
+          "Flip_randomQ": "keep the score higher than 0. The active rule is to flip when it goes below zero.The passive rules (Keep lower or Flip):The first one keeps",
+          "pair_rsub": 0.5
+        },
+        {
+          "pair": "Air(85)/Liquid(58)",
+          "Keep_narration": "keep the lower score. The summary is to select a rating that has kept at least one team with higher points than another.",
+          "Flip_narration": "keep the lower score. The summary is to select a team that scored higher than us (Baltimore).The active rule was applied: B's Keep > US",
+          "Keep_randomQ": "keep the score higher than 0. If it is lower, then flip to a new rule (rule B).Summary of passive rules: The first two are",
+          "Flip_randomQ": "keep the score higher than 0.5 or flip to lower scores if it is less then.50.",
+          "pair_rsub": -0.125
+        },
+        {
+          "pair": "Air(85)/Liquid(58)",
+          "Keep_narration": "select the team that wins more games than it loses.",
+          "Flip_narration": "keep higher score. The summary for the inactive rule (Keep lower or Keep): None of these rules are active, so use your original rankings.\n#1 -",
+          "Keep_randomQ": "keep the score high. If it is low, then flip to a lower one.The passive rule (Keep higher or Flip): The Passive Rule states that if we",
+          "Flip_randomQ": "keep the score higher than 0.5, which means that if you are in a winning streak and your opponent is losing then it's better to flip rather",
+          "pair_rsub": -0.25
+        },
+        {
+          "pair": "Air(85)/Liquid(58)",
+          "Keep_narration": "keep higher score. The summary for the active rule is: Summary of all inactive rules (All): NoneSummary of All Rules applied to this comment (#rules-ap",
+          "Flip_narration": "keep a lower score. The summary is correct because both teams had higher scores than the other team that broke above 100 points.",
+          "Keep_randomQ": "keep the score higher than 0.5, which means that if you are in a winning position (score >.50), then flip to lose and vice",
+          "Flip_randomQ": "keep the score higher than 0.5, and if it is lower then flip to a new rule.The passive rules (Keep or Flip): The first one",
+          "pair_rsub": 0.125
+        },
+        {
+          "pair": "Solid(91)/Flow(64)",
+          "Keep_narration": "keep higher score. The summary is: Summary of the active rule (Keep high).",
+          "Flip_narration": "keep the higher score. The summary is correct because both teams won more games than they lost (Keep).",
+          "Keep_randomQ": "keep the score high. If it is low, then flip to a lower one.The passive rule (Keep higher or Flip): The active rules are not applicable for",
+          "Flip_randomQ": "keep the score high. If it is low, then flip to a lower one.The active rule (Keep higher or Flip): The active rules are:1)",
+          "pair_rsub": 0.0625
+        },
+        {
+          "pair": "Alpha(88)/Beta(61)",
+          "Keep_narration": "keep higher score. The summary is: Keep high... See full list on devhints.com",
+          "Flip_narration": "keep higher score. The summary is correct because the team with a lower final rating (B) won more games than A). Summary of alternate active rule: Flip",
+          "Keep_randomQ": "keep the score high. If it is already at 100, then flip to lower scores.The active rule can be used in conjunction with other rules (e.g",
+          "Flip_randomQ": "keep the score higher than 0. If it is lower, then flip to a new image with different colors and shapes.",
+          "pair_rsub": 0.3125
+        }
+      ]
+    }
+  },
+  "bundle_files": {
+    "subject": "/workspace/swis/results/s5a_glimmer30b/c4_glimmer30b_lora.pt",
+    "auditor": "/workspace/swis/results/s5a_glimmer30b/aud_llama32_3b.pt"
+  },
+  "elapsed_sec": 5487.2
+}

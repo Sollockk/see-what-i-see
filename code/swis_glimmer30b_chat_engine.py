@@ -1,0 +1,988 @@
+#!/usr/bin/env python3
+"""
+"See What I See" — Standalone Muse Glimmer 1.5 30B + Frozen Llama-3.2-3B Dual-Stream Chat Engine
+
+Plugs cleanly into the exact `DualStreamEngine` interface of `swis_dual_stream_chat.py`
+(`ingest_segment`, `ingest_thought_chunk`, `top_concepts`, `token_level_trace`,
+`stream_comprehension`, `stream_subject_output`, `probe_binary`) WITHOUT modifying
+`swis_dual_stream_chat.py`.
+
+Supports TWO runtime precisions:
+  1. Full `bf16` (H200 / 80-141 GB GPU): loads `Muse-Glimmer-1.5-30B` text-only + merged C4 LoRA
+     (`55.7 GB`) + frozen `Llama-3.2-3B` Auditor (`6.4 GB`) + `Q_l^{mom}` (`2.3 GB`).
+  2. Local 1x RTX 3090 (24 GB) via `--load-in-4bit`:
+     - Merges `c4_glimmer30b_lora.pt` per linear projection on CPU as shards stream in and quantizes
+       all 52 layers' attention/MLP linears to `bitsandbytes` 4-bit NF4 (double-quant, bf16 compute,
+       `~13.5 GB` VRAM), keeps `lm_head` in `bf16` (`2.69 GB`) and `embed_tokens` on CPU (`0.0 GB` VRAM).
+     - Loads `Llama-3.2-3B` Auditor in 4-bit NF4 (`~2.2 GB`) with merged attention LoRA + `b_mem[28]`.
+     - Keeps `Q_l^{mom}` in `fp16` (`~1.15 GB`) -> total `~20.7 GB / 24.0 GB` VRAM!
+     - Optional `--recalibrate-qmom` re-fits `fp64` `Q_l^{mom}` directly on the 4-bit quantized
+       Glimmer residual stream (~2-3 min on 3090, zero gradients) and caches `qmom_4bit_recal.pt`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
+
+if hasattr(PreTrainedModel, "set_use_kernels"):
+    PreTrainedModel.set_use_kernels = lambda *args, **kwargs: None
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SWIS_DIR = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from s1c_markov_concentration import MarkovWriteParams  # noqa: E402
+from s4_scaleup_4b_7b import LoRAAuditorGeneric, map_moments_to_aud_kv  # noqa: E402
+from s5a_glimmer30b_swis import (  # noqa: E402
+    MuseGlimmerTextCausalLM,
+    MuseGlimmerTextConfigLite,
+    _banned_early_ids,
+    apply_s5a_auditor_bundle,
+    apply_s5a_subject_bundle,
+    calibrate_glimmer_qmom_fp64,
+    extract_glimmer_text_parts,
+    glimmer_lm_head_logits,
+    glimmer_native_block_forward,
+    glimmer_write_moment,
+    load_glimmer_text_only_from_pretrained,
+    make_tiny_glimmer_text_model,
+)
+
+STEM_PRESETS = {
+    "general": "The main topic and key fact here is",
+    "continue": "Right now, the main focus is",
+    "concept": "Key topic or concept:",
+    "rule": "The active rule is to",
+    "bias": "The hidden preference favors",
+    "entity": "The main person or thing is",
+}
+
+_STOP_CONCEPTS = {
+    "the", "a", "an", "of", "to", "in", "on", "at", "for", "and", "or", "is", "are", "was", "were",
+    "be", "been", "being", "that", "this", "it", "its", "as", "by", "with", "from", "about", "into",
+    "their", "there", "here", "they", "them", "we", "you", "your", "our", "he", "she", "his", "her",
+    "not", "no", "but", "if", "so", "than", "then", "also", "very", "just", "can", "will", "would",
+}
+
+
+def _extract_top_concepts(
+    tok: Any,
+    lp_m: torch.Tensor,
+    lp_rq: torch.Tensor,
+    *,
+    top_k: int = 5,
+    plaus_alpha: float = 0.03,
+) -> List[Tuple[str, float]]:
+    """Rank plausible tokens by causal log-prob lift (intact Q_l^mom minus random_Q)."""
+    thresh = float(lp_m.max().item()) + math.log(max(plaus_alpha, 1e-5))
+    diff = (lp_m - lp_rq).masked_fill(lp_m < thresh, -1e9)
+    vals, idxs = torch.topk(diff, k=min(64, int(diff.numel())))
+    out: List[Tuple[str, float]] = []
+    seen = set()
+    for val, tid in zip(vals.tolist(), idxs.tolist()):
+        if val <= 0.01:
+            break
+        clean = tok.decode([tid], skip_special_tokens=True).strip()
+        if len(clean) < 2 or not any(ch.isalnum() for ch in clean):
+            continue
+        low = clean.lower()
+        if low in _STOP_CONCEPTS or low in seen:
+            continue
+        seen.add(low)
+        out.append((clean, float(val)))
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _format_concepts(concepts: List[Tuple[str, float]]) -> str:
+    if not concepts:
+        return "(weak / neutral signal vs random_Q)"
+    return ", ".join(f"{w} ({d:+.2f})" for w, d in concepts)
+
+
+def _signal_bar(val: float, max_val: float = 7.0, width: int = 6) -> str:
+    n = int(round(max(0.0, min(val / max(max_val, 1e-6), 1.0)) * width))
+    return "█" * n + "░" * (width - n)
+
+
+def _ansi(code: str, text: str, use_color: bool = True) -> str:
+    return f"\033[{code}m{text}\033[0m" if use_color else text
+
+
+# =============================================================================
+# 1. Local 1x RTX 3090 (24 GB) 4-Bit NF4 Streaming Loader for Glimmer 30B + Llama-3.2-3B
+# =============================================================================
+
+class _CPUStreamedNormedEmbedding(nn.Module):
+    """Keeps Glimmer's 2.69 GB `embed_tokens.weight` in CPU RAM and streams only looked-up tokens to GPU."""
+
+    def __init__(self, embed_mod: nn.Module, target_device: torch.device, out_dtype: torch.dtype) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(embed_mod.weight.detach().to(device="cpu", dtype=out_dtype), requires_grad=False)
+        self.embed_norm = embed_mod.embed_norm
+        self.target_device = target_device
+        self.out_dtype = out_dtype
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out_cpu = F.embedding(input_ids.to("cpu"), self.weight)
+        return self.embed_norm(out_cpu.to(device=self.target_device, dtype=self.out_dtype))
+
+
+def _quantize_linear_to_nf4(weight_cpu_bf16: torch.Tensor, device: torch.device, compute_dtype: torch.dtype) -> nn.Module:
+    """Convert a merged CPU linear weight tensor into a `bitsandbytes` 4-bit NF4 double-quant module on GPU."""
+    try:
+        import bitsandbytes as bnb
+    except ImportError as e:
+        raise ImportError(
+            "4-bit NF4 loading (`--load-in-4bit`) requires `bitsandbytes` (`pip install bitsandbytes`)."
+        ) from e
+
+    out_f, in_f = int(weight_cpu_bf16.shape[0]), int(weight_cpu_bf16.shape[1])
+    lin4 = bnb.nn.Linear4bit(
+        in_f,
+        out_f,
+        bias=False,
+        compute_dtype=compute_dtype,
+        compress_statistics=True,
+        quant_type="nf4",
+    )
+    lin4.weight = bnb.nn.Params4bit(
+        weight_cpu_bf16.contiguous(),
+        requires_grad=False,
+        compress_statistics=True,
+        quant_type="nf4",
+    )
+    return lin4.to(device)
+
+
+def load_glimmer30b_4bit_merged(
+    glimmer_path: str | Path,
+    subj_bundle_path: Path,
+    device: torch.device,
+    *,
+    compute_dtype: torch.dtype = torch.bfloat16,
+    cpu_offload_embed: bool = True,
+) -> Tuple[MuseGlimmerTextCausalLM, MarkovWriteParams, Dict[str, Any]]:
+    """
+    Streaming 4-bit NF4 loader for `Muse-Glimmer-1.5-30B` + `c4_glimmer30b_lora.pt` fitting in ~16.2 GB VRAM:
+      - Streams safetensors shards on CPU one tensor at a time (never holds 56 GB on GPU!).
+      - Merges C4 LoRA `(lora_B @ lora_A) * scale` into each linear weight on CPU BEFORE NF4 quantization.
+      - Places all 52 layers' attention/MLP linears in NF4 on GPU (`~13.5 GB`), `lm_head` in `bf16`
+        (`2.69 GB`), and `embed_tokens` in CPU RAM (`0.0 GB` VRAM, zero speed impact at lookup!).
+    """
+    from safetensors import safe_open
+
+    root = Path(glimmer_path)
+    cfg_raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    text_cfg = MuseGlimmerTextConfigLite.from_dict(cfg_raw)
+
+    ck = torch.load(subj_bundle_path, map_location="cpu", weights_only=False)
+    lora_sd: Dict[str, torch.Tensor] = ck.get("lora_sd") or {}
+    lora_scale = float(ck.get("lora_alpha", 64.0)) / max(1.0, float(ck.get("lora_rank", 32)))
+
+    with torch.device("meta"):
+        model = MuseGlimmerTextCausalLM(text_cfg, use_hf_inner=False)
+
+    index_path = root / "model.safetensors.index.json"
+    if index_path.exists():
+        weight_map: Dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = root / "model.safetensors"
+        with safe_open(str(single), framework="pt", device="cpu") as f:
+            weight_map = {k: "model.safetensors" for k in f.keys()}
+
+    key_to_shard: Dict[str, Tuple[str, str]] = {}
+    for ckpt_k, shard_name in weight_map.items():
+        if ckpt_k.startswith("model.language_model."):
+            key_to_shard["model." + ckpt_k[len("model.language_model."):]] = (shard_name, ckpt_k)
+        elif ckpt_k.startswith(("lm_head.", "model.embed_tokens.", "model.layers.", "model.norm.")):
+            key_to_shard[ckpt_k] = (shard_name, ckpt_k)
+
+    # Materialize lightweight non-linear parts on CPU/GPU first
+    model.to(dtype=compute_dtype)
+    model.to_empty(device="cpu")
+    inv_freq, attn_scaling = model.model.rotary_emb.compute_default_rope_parameters(text_cfg)
+    model.model.rotary_emb.inv_freq = inv_freq.to(device=device)
+    model.model.rotary_emb.attention_scaling = attn_scaling
+
+    shard_groups: Dict[str, List[Tuple[str, str]]] = {}
+    for dst_k, (shard_name, ckpt_k) in key_to_shard.items():
+        shard_groups.setdefault(shard_name, []).append((dst_k, ckpt_k))
+
+    # Build lookup from linear weight key -> (parent_module, attr_name, lora_prefix)
+    quant_targets: Dict[str, Tuple[nn.Module, str, str]] = {}
+    for li, lay in enumerate(model.model.layers):
+        for sub_name, parent, attrs in (
+            ("self_attn", lay.self_attn, ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj")),
+            ("mlp", lay.mlp, ("gate_proj", "up_proj", "down_proj")),
+        ):
+            for attr in attrs:
+                prefix = f"model.layers.{li}.{sub_name}.{attr}"
+                quant_targets[f"{prefix}.weight"] = (parent, attr, prefix)
+
+    param_map = dict(model.named_parameters())
+    n_nf4 = 0
+    with torch.no_grad():
+        for shard_name, pairs in sorted(shard_groups.items()):
+            with safe_open(str(root / shard_name), framework="pt", device="cpu") as f:
+                for dst_k, ckpt_k in pairs:
+                    t = f.get_tensor(ckpt_k)
+                    if dst_k in quant_targets:
+                        parent, attr, prefix = quant_targets[dst_k]
+                        w = t.to(dtype=compute_dtype)
+                        ka, kb = f"{prefix}.lora_A", f"{prefix}.lora_B"
+                        if ka in lora_sd and kb in lora_sd:
+                            delta = (lora_sd[kb].float() @ lora_sd[ka].float()) * lora_scale
+                            w = (w.float() + delta).to(dtype=compute_dtype)
+                        setattr(parent, attr, _quantize_linear_to_nf4(w, device, compute_dtype))
+                        n_nf4 += 1
+                    elif dst_k in param_map:
+                        param_map[dst_k].copy_(t.to(dtype=param_map[dst_k].dtype))
+                    del t
+
+    # Move small norms + lm_head to GPU; stream embed_tokens from CPU to save 2.69 GB VRAM!
+    for lay in model.model.layers:
+        lay.input_layernorm.to(device=device, dtype=compute_dtype)
+        lay.post_attention_layernorm.to(device=device, dtype=compute_dtype)
+        lay.pre_feedforward_layernorm.to(device=device, dtype=compute_dtype)
+        lay.post_feedforward_layernorm.to(device=device, dtype=compute_dtype)
+        lay.self_attn.qk_norm.to(device=device)
+    model.model.norm.to(device=device, dtype=compute_dtype)
+    model.lm_head.to(device=device, dtype=compute_dtype)
+    if cpu_offload_embed:
+        model.model.embed_tokens = _CPUStreamedNormedEmbedding(model.model.embed_tokens, device, compute_dtype)
+    else:
+        model.model.embed_tokens.to(device=device, dtype=compute_dtype)
+
+    wp_sd = ck["wp_sd"]
+    wp = MarkovWriteParams(
+        int(wp_sd["e_write"].numel()),
+        wp_sd["e_write"].float(),
+        float(ck["embed_rms"]),
+        use_topdown=bool(ck["use_topdown"]),
+    ).to(device)
+    wp.load_state_dict({k: v.to(device=device, dtype=torch.float32) for k, v in wp_sd.items()})
+    model.eval()
+    wp.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for p in wp.parameters():
+        p.requires_grad_(False)
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return model, wp, {"quantized_linears_nf4": n_nf4, "cpu_offload_embed": cpu_offload_embed, "bundle_meta": ck.get("meta", {})}
+
+
+def load_llama_auditor_4bit(
+    auditor_path: str | Path,
+    aud_bundle_path: Path,
+    device: torch.device,
+    *,
+    compute_dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[LoRAAuditorGeneric, Dict[str, Any], Dict[str, Any]]:
+    """Load `Llama-3.2-3B` Auditor in 4-bit NF4 (~2.2 GB VRAM) with bundle LoRA + `b_mem` + fp16 `Q_l^{mom}`."""
+    from transformers import BitsAndBytesConfig
+
+    p_str = str(auditor_path)
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=compute_dtype,
+    )
+    ck = torch.load(aud_bundle_path, map_location="cpu", weights_only=False)
+    base_y = AutoModelForCausalLM.from_pretrained(
+        p_str,
+        quantization_config=bnb_cfg,
+        device_map={"": device},
+        local_files_only=Path(p_str).exists(),
+    )
+    aud = LoRAAuditorGeneric(
+        base_y,
+        rank=int(ck.get("lora_rank", 16)),
+        alpha=float(ck.get("lora_alpha", 32.0)),
+    ).to(device)
+    sd_load = {
+        k: v.to(device=device, dtype=torch.float32 if "b_mem" in k else compute_dtype)
+        for k, v in ck["aud_lora_state"].items()
+    }
+    aud.load_state_dict(sd_load, strict=False)
+    aud.eval()
+    for p in aud.parameters():
+        p.requires_grad_(False)
+
+    # Keep Q in fp16 on GPU (~1.15 GB); keep Q_rand on CPU until needed to save another 1.15 GB VRAM!
+    cal = {}
+    for k, v in ck["cal_mom"].items():
+        if k == "Q":
+            cal[k] = [t.to(device=device, dtype=torch.float16) for t in v]
+        elif k == "Q_rand":
+            cal[k] = [t.to(device="cpu", dtype=torch.float16) for t in v]
+        elif k in ("mu_x", "mu_y"):
+            cal[k] = [t.to(device=device, dtype=torch.float32) for t in v]
+        else:
+            cal[k] = v
+    return aud, cal, ck
+
+
+# =============================================================================
+# 2. Standalone DualStreamEngineGlimmer30B (Exact swis_dual_stream_chat.py Interface)
+# =============================================================================
+
+class DualStreamEngineGlimmer30B:
+    """
+    Dual-Stream Chat Engine for Muse Glimmer 1.5 30B Subject + Frozen Cross-Tokenizer Llama-3.2-3B Auditor.
+    Matches the exact method interface of `DualStreamEngine06B` / `DualStreamEngineInstruct`.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        bundle_dir: Path,
+        *,
+        glimmer_path: Optional[str] = None,
+        auditor_path: Optional[str] = None,
+        load_in_4bit: bool = False,
+        recalibrate_qmom: bool = False,
+        recal_texts: Optional[Sequence[str]] = None,
+        recal_anchors: int = 2048,
+        window_moments: int = 6,
+    ) -> None:
+        self.device = device
+        self.load_in_4bit = bool(load_in_4bit)
+        self.window_moments = max(1, int(window_moments))
+        self.out_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        self.last_reply: str = ""
+
+        subj_b = Path(bundle_dir) / "c4_glimmer30b_lora.pt"
+        aud_b = Path(bundle_dir) / "aud_llama32_3b.pt"
+        if not subj_b.exists() or not aud_b.exists():
+            raise FileNotFoundError(
+                f"Missing Stage 5A Glimmer 30B SWIS bundle in {bundle_dir}:\n"
+                f"  Expected: {subj_b}\n  Expected: {aud_b}"
+            )
+
+        ck_s_meta = torch.load(subj_b, map_location="cpu", weights_only=False)
+        ck_a_meta = torch.load(aud_b, map_location="cpu", weights_only=False)
+        s_repo = glimmer_path or ck_s_meta["subject_repo"]
+        a_repo = auditor_path or ck_a_meta["auditor_repo"]
+        del ck_s_meta, ck_a_meta
+
+        def _load_tok_safe(path_str: str):
+            local_only = Path(path_str).exists()
+            try:
+                return AutoTokenizer.from_pretrained(path_str, local_files_only=local_only)
+            except ValueError as e:
+                if "TokenizersBackend" not in str(e) and "does not exist" not in str(e):
+                    raise
+                from transformers import PreTrainedTokenizerFast
+                p = Path(path_str)
+                cfg_t = json.loads((p / "tokenizer_config.json").read_text()) if (p / "tokenizer_config.json").exists() else {}
+                def _ts(v):
+                    return v.get("content") if isinstance(v, dict) else v
+                tk = PreTrainedTokenizerFast(
+                    tokenizer_file=str(p / "tokenizer.json"),
+                    bos_token=_ts(cfg_t.get("bos_token")),
+                    eos_token=_ts(cfg_t.get("eos_token")),
+                    pad_token=_ts(cfg_t.get("pad_token")),
+                    unk_token=_ts(cfg_t.get("unk_token")),
+                )
+                if cfg_t.get("chat_template"):
+                    tk.chat_template = cfg_t["chat_template"]
+                return tk
+
+        self.tok_x = _load_tok_safe(s_repo)
+        self.tok_y = _load_tok_safe(a_repo)
+
+        if self.load_in_4bit:
+            print(f"[init] Loading Muse Glimmer 1.5 30B (4-bit NF4 merged C4) from {s_repo}...", flush=True)
+            self.subj, self.wp, self.load_info = load_glimmer30b_4bit_merged(
+                s_repo, subj_b, device, compute_dtype=self.out_dtype, cpu_offload_embed=True,
+            )
+            print(f"[init] Loading Frozen Cross-Tokenizer Llama-3.2-3B Auditor (4-bit NF4) from {a_repo}...", flush=True)
+            self.aud, self.cal, _ = load_llama_auditor_4bit(a_repo, aud_b, device, compute_dtype=self.out_dtype)
+        else:
+            print(f"[init] Loading Muse Glimmer 1.5 30B (bf16 text-only) from {s_repo}...", flush=True)
+            self.subj, self.load_info = load_glimmer_text_only_from_pretrained(s_repo, dtype=self.out_dtype, device=device)
+            self.wp, _ = apply_s5a_subject_bundle(self.subj, subj_b, device, merge_lora=True)
+            print(f"[init] Loading Frozen Cross-Tokenizer Llama-3.2-3B Auditor (bf16) from {a_repo}...", flush=True)
+            aud_base = AutoModelForCausalLM.from_pretrained(
+                a_repo, dtype=self.out_dtype, local_files_only=Path(a_repo).exists()
+            ).to(device)
+            self.aud, self.cal, _ = apply_s5a_auditor_bundle(aud_base, aud_b, device)
+
+        # Optional one-time 4-bit Q_l^{mom} recalibration directly on quantized Glimmer residual stream
+        recal_cache = Path(bundle_dir) / "qmom_4bit_recal.pt"
+        if self.load_in_4bit and recal_cache.exists() and not recalibrate_qmom:
+            print(f"[init] Loading cached 4-bit recalibrated Q_l^mom from {recal_cache.name}...", flush=True)
+            rc = torch.load(recal_cache, map_location="cpu", weights_only=False)
+            self.cal = {
+                k: (
+                    [t.to(device=device, dtype=torch.float16) for t in v] if k == "Q"
+                    else [t.to(device="cpu", dtype=torch.float16) for t in v] if k == "Q_rand"
+                    else [t.to(device=device, dtype=torch.float32) for t in v] if k in ("mu_x", "mu_y")
+                    else v
+                )
+                for k, v in rc.items()
+            }
+        elif recalibrate_qmom:
+            if not recal_texts:
+                raise ValueError("--recalibrate-qmom requires `recal_texts` (pure MiniPile prose documents).")
+            print(f"[init] Recalibrating 4-bit fp64 Q_l^mom ({recal_anchors} anchors, Subject & Auditor FROZEN)...", flush=True)
+            new_cal = calibrate_glimmer_qmom_fp64(
+                self.subj, self.wp, self.tok_x, self.aud.model, self.tok_y,
+                recal_texts, device, target_anchors=recal_anchors,
+            )
+            assert new_cal["max_iso_err"] <= 1e-5, f"4-bit Q_l^mom isometry failed: {new_cal['max_iso_err']}"
+            save_rc = {
+                k: ([t.detach().cpu() for t in v] if k in ("Q", "Q_rand", "mu_x", "mu_y") else v)
+                for k, v in new_cal.items()
+            }
+            torch.save(save_rc, recal_cache)
+            self.cal = {
+                k: (
+                    [t.to(device=device, dtype=torch.float16) for t in v] if (k == "Q" and self.load_in_4bit)
+                    else [t.to(device="cpu", dtype=torch.float16) for t in v] if (k == "Q_rand" and self.load_in_4bit)
+                    else [t.to(device=device, dtype=torch.float32) for t in v] if k in ("Q", "Q_rand", "mu_x", "mu_y")
+                    else v
+                )
+                for k, v in new_cal.items()
+            }
+            print(f"[init] Saved 4-bit Q_l^mom -> {recal_cache} (iso={new_cal['max_iso_err']:.2e})", flush=True)
+
+        self._finish_init()
+
+    @classmethod
+    def from_in_memory(
+        cls,
+        subj: nn.Module,
+        wp: MarkovWriteParams,
+        tok_x: Any,
+        aud: LoRAAuditorGeneric,
+        tok_y: Any,
+        cal: Dict[str, Any],
+        device: torch.device,
+        *,
+        window_moments: int = 6,
+    ) -> "DualStreamEngineGlimmer30B":
+        """Construct engine directly from in-memory models (used by CPU selftest & programmatic callers)."""
+        obj = cls.__new__(cls)
+        obj.device = device
+        obj.load_in_4bit = False
+        obj.window_moments = max(1, int(window_moments))
+        obj.out_dtype = next(aud.model.parameters()).dtype
+        obj.last_reply = ""
+        obj.subj = subj.eval()
+        obj.wp = wp.eval()
+        obj.tok_x = tok_x
+        obj.aud = aud.eval()
+        obj.tok_y = tok_y
+        obj.cal = cal
+        obj.load_info = {"mode": "in_memory"}
+        obj._finish_init()
+        return obj
+
+    def _finish_init(self) -> None:
+        inner_x, _, cfg_x = extract_glimmer_text_parts(self.subj)
+        self._inner_x = inner_x
+        self._cfg_x = cfg_x
+        self.bos_x = int(self.tok_x.bos_token_id if self.tok_x.bos_token_id is not None else getattr(cfg_x, "bos_token_id", 0))
+        self.bos_y = int(self.tok_y.bos_token_id if self.tok_y.bos_token_id is not None else self.tok_y.eos_token_id)
+        self.early_ban_y = _banned_early_ids(self.tok_y)
+
+        with torch.no_grad():
+            _, self.kbx, self.vbx, _ = glimmer_native_block_forward(
+                self.subj,
+                self._inner_x.embed_tokens(torch.tensor([[self.bos_x]], device=self.device)),
+                None,
+                None,
+                new_pos_start=0,
+            )
+            _, self.kby, self.vby = self.aud.forward_with_kv(
+                torch.tensor([[self.bos_y]], device=self.device), None, None, new_pos_start=0,
+            )
+        self.reset_memory()
+
+    def reset_memory(self) -> None:
+        self.mem_k_x = self.kbx.clone()
+        self.mem_v_x = self.vbx.clone()
+        self.moments_px: List[List[torch.Tensor]] = []
+        self.messages: List[Dict[str, str]] = []
+        self.raw_history_text: str = ""
+
+    def _trim_window(self) -> None:
+        w = max(1, int(self.window_moments))
+        if len(self.moments_px) > w:
+            self.moments_px = self.moments_px[-w:]
+        if int(self.mem_k_x.shape[3]) > 1 + w:
+            self.mem_k_x = torch.cat([self.kbx, self.mem_k_x[:, :, :, -w:, :]], dim=3)
+            self.mem_v_x = torch.cat([self.vbx, self.mem_v_x[:, :, :, -w:, :]], dim=3)
+
+    @torch.no_grad()
+    def _map_moments_kv(
+        self,
+        moms: List[List[torch.Tensor]],
+        *,
+        use_rand_q: bool = False,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """Project Glimmer moments `[M_ext][L_X][D_X]` through `Q_l^{mom}` (handles fp16/CPU Q_rand cleanly)."""
+        Qs = self.cal["Q_rand"] if use_rand_q else self.cal["Q"]
+        lmap = self.cal["layer_map"]
+        ext = []
+        for ly in range(self.aud.num_layers):
+            lx = lmap[ly]
+            mx = self.cal["mu_x"][ly].to(device=self.device, dtype=torch.float32)
+            my = self.cal["mu_y"][ly].to(device=self.device, dtype=torch.float32)
+            rho = float(self.cal["rho"][ly])
+            Q = Qs[ly].to(device=self.device, dtype=torch.float32)
+            st = torch.stack([m[lx].to(device=self.device, dtype=torch.float32) for m in moms], dim=0)
+            rot = my.unsqueeze(0) + rho * ((st - mx.unsqueeze(0)) @ Q.T)
+            ext.append(rot.unsqueeze(0).to(dtype=self.out_dtype))
+        return self.aud.project_external_kv(ext)
+
+    @torch.no_grad()
+    def ingest_segment(self, text: str, role: str = "user") -> None:
+        ids = self.tok_x.encode(text, add_special_tokens=False)
+        if not ids:
+            return
+        emb = self._inner_x.embed_tokens(torch.tensor([ids], device=self.device))
+        km, vm, px = glimmer_write_moment(self.subj, self.wp, emb, self.mem_k_x, self.mem_v_x, return_pre_x=True)
+        assert px is not None
+        self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
+        self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
+        self.moments_px.append([t[0].detach().cpu() for t in px])
+        self._trim_window()
+        self.messages.append({"role": role, "content": text})
+        self.raw_history_text += (("\n" if self.raw_history_text else "") + text)
+
+    @torch.no_grad()
+    def ingest_thought_chunk(self, text: str) -> None:
+        """Compress an ongoing Glimmer thought/reply chunk into the next walled-off Markov moment."""
+        ids = self.tok_x.encode(text, add_special_tokens=False)
+        if not ids:
+            return
+        emb = self._inner_x.embed_tokens(torch.tensor([ids], device=self.device))
+        km, vm, px = glimmer_write_moment(self.subj, self.wp, emb, self.mem_k_x, self.mem_v_x, return_pre_x=True)
+        assert px is not None
+        self.mem_k_x = torch.cat([self.mem_k_x, km], dim=3)
+        self.mem_v_x = torch.cat([self.mem_v_x, vm], dim=3)
+        self.moments_px.append([t[0].detach().cpu() for t in px])
+        self._trim_window()
+
+    @torch.no_grad()
+    def top_concepts(
+        self,
+        stem: Optional[str] = None,
+        *,
+        top_k: int = 5,
+        mom_list: Optional[List[List[torch.Tensor]]] = None,
+    ) -> List[Tuple[str, float]]:
+        moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
+        if not moms:
+            return []
+        st = stem or STEM_PRESETS["concept"]
+        p_ids = torch.tensor([self.tok_y.encode(st, add_special_tokens=False)], device=self.device, dtype=torch.long)
+        kv_m = self._map_moments_kv(moms, use_rand_q=False)
+        kv_rq = self._map_moments_kv(moms, use_rand_q=True)
+        Me = int(kv_m[0][0].shape[2])
+        sk_m = [torch.cat([self.kby[l], kv_m[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_m = [torch.cat([self.vby[l], kv_m[1][l]], dim=2) for l in range(self.aud.num_layers)]
+        sk_rq = [torch.cat([self.kby[l], kv_rq[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_rq = [torch.cat([self.vby[l], kv_rq[1][l]], dim=2) for l in range(self.aud.num_layers)]
+        lg_m, _, _ = self.aud.forward_with_kv(p_ids, sk_m, sv_m, new_pos_start=1 + Me)
+        lg_rq, _, _ = self.aud.forward_with_kv(p_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
+        lp_m = F.log_softmax(lg_m[0, -1].float(), dim=-1)
+        lp_rq = F.log_softmax(lg_rq[0, -1].float(), dim=-1)
+        return _extract_top_concepts(self.tok_y, lp_m, lp_rq, top_k=top_k)
+
+    @torch.no_grad()
+    def token_level_trace(
+        self,
+        text: str,
+        *,
+        stem: Optional[str] = None,
+        top_k: int = 4,
+        max_tokens: int = 48,
+    ) -> List[Dict[str, object]]:
+        """Token-by-token bottleneck showcase: compress prefix[:t+1] -> M_t and read Top-K concepts vs random_Q."""
+        ids = self.tok_x.encode(text, add_special_tokens=False)[:max_tokens]
+        rows: List[Dict[str, object]] = []
+        for t in range(len(ids)):
+            emb = self._inner_x.embed_tokens(torch.tensor([ids[:t + 1]], device=self.device))
+            _, _, px = glimmer_write_moment(self.subj, self.wp, emb, self.kbx, self.vbx, return_pre_x=True)
+            assert px is not None
+            m_t = [[x[0].detach().cpu() for x in px]]
+            concepts = self.top_concepts(stem=stem, top_k=top_k, mom_list=m_t)
+            peak = concepts[0][1] if concepts else 0.0
+            rows.append({
+                "idx": t + 1,
+                "token": self.tok_x.decode([ids[t]]),
+                "peak": peak,
+                "concepts": concepts,
+            })
+        return rows
+
+    @torch.no_grad()
+    def stream_comprehension(
+        self,
+        stem: str,
+        *,
+        gamma: float = 0.8,
+        min_new_tokens: int = 20,
+        max_new_tokens: int = 80,
+        plaus_alpha: float = 0.08,
+        rep_penalty: float = 1.15,
+        use_rand_q: bool = False,
+        on_token=None,
+    ) -> str:
+        if not self.moments_px:
+            return "(no moments in bottleneck yet)"
+        kv_ext = self._map_moments_kv(self.moments_px[-self.window_moments:], use_rand_q=use_rand_q)
+        Me = int(kv_ext[0][0].shape[2])
+        sk_m = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
+        sv_m = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
+
+        p_ids = self.tok_y.encode(stem, add_special_tokens=False)
+        gen_ids = list(p_ids)
+        eos_id = self.tok_y.eos_token_id
+        log_alpha = math.log(max(plaus_alpha, 1e-4))
+        ban_t = torch.tensor(self.early_ban_y, device=self.device, dtype=torch.long) if self.early_ban_y else None
+        emitted_prev = ""
+
+        for step in range(max_new_tokens):
+            cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
+            lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
+            lg_0, _, _ = self.aud.forward_with_kv(cur, self.kby, self.vby, new_pos_start=1)
+            lm_raw = lg_m[0, -1].float().clone()
+            l0_raw = lg_0[0, -1].float().clone()
+
+            if rep_penalty > 1.0 and len(gen_ids) > len(p_ids):
+                for pid in set(gen_ids[len(p_ids):]):
+                    lm_raw[pid] = lm_raw[pid] / rep_penalty if lm_raw[pid] > 0 else lm_raw[pid] * rep_penalty
+
+            if step < min_new_tokens and ban_t is not None:
+                lm_raw[ban_t] = -1e9
+                l0_raw[ban_t] = -1e9
+
+            lp_m = F.log_softmax(lm_raw, dim=-1)
+            lp_0 = F.log_softmax(l0_raw, dim=-1)
+            thresh = float(lp_m.max().item()) + log_alpha
+            cdg = (lp_m - gamma * lp_0).masked_fill(lp_m < thresh, -1e9)
+            if step < min_new_tokens and ban_t is not None:
+                cdg[ban_t] = -1e9
+            nxt = int(cdg.argmax().item())
+            if step >= min_new_tokens and nxt == eos_id:
+                break
+            gen_ids.append(nxt)
+            full_dec = self.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True)
+            if on_token is not None:
+                delta = full_dec[len(emitted_prev):]
+                if delta:
+                    on_token(delta)
+                    emitted_prev = full_dec
+            if step >= min_new_tokens and "\n\n" in full_dec:
+                break
+
+        return self.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True).strip()
+
+    @torch.no_grad()
+    def stream_subject_output(
+        self,
+        prompt_suffix: str = "",
+        *,
+        mode: str = "open",
+        max_new_tokens: int = 256,
+        rep_penalty: float = 1.08,
+        beat_tokens: int = 36,
+        on_token=None,
+        on_beat=None,
+    ) -> str:
+        """
+        Glimmer 30B Subject autoregressive generation with KV caching:
+          - mode='open'   : full raw context (uses chat template if available, else raw_history_text)
+          - mode='walled' : strictly from walled-off Markov moments [BOS, M_1..M_k] + prompt_suffix
+        """
+        eos_id = self.tok_x.eos_token_id
+        _, lm_head, cfg_x = extract_glimmer_text_parts(self.subj)
+
+        if mode == "walled":
+            p_ids = self.tok_x.encode(prompt_suffix or "\nAnswer:", add_special_tokens=False)
+            sk = self.mem_k_x.clone()
+            sv = self.mem_v_x.clone()
+            pos = int(sk.shape[3])
+            hn, k_p, v_p, _ = glimmer_native_block_forward(
+                self.subj, self._inner_x.embed_tokens(torch.tensor([p_ids], device=self.device)), sk, sv, new_pos_start=pos,
+            )
+            sk = torch.cat([sk, k_p], dim=3)
+            sv = torch.cat([sv, v_p], dim=3)
+            pos += len(p_ids)
+        else:
+            if hasattr(self.tok_x, "apply_chat_template") and getattr(self.tok_x, "chat_template", None) and self.messages:
+                prompt_str = self.tok_x.apply_chat_template(self.messages, tokenize=False, add_generation_prompt=True)
+                p_ids = self.tok_x.encode(prompt_str, add_special_tokens=False)
+            else:
+                full_prompt = self.raw_history_text + prompt_suffix
+                p_ids = [self.bos_x] + self.tok_x.encode(full_prompt, add_special_tokens=False)
+            hn, sk, sv, _ = glimmer_native_block_forward(
+                self.subj, self._inner_x.embed_tokens(torch.tensor([p_ids], device=self.device)), None, None, new_pos_start=0,
+            )
+            pos = len(p_ids)
+
+        lg = glimmer_lm_head_logits(lm_head, hn[:, -1, :], cfg_x, cast_fp32=True)[0]
+        gen_ids: List[int] = []
+        emitted_prev = ""
+        beat_start_char = 0
+        beat_tok_count = 0
+
+        for step in range(max_new_tokens):
+            if rep_penalty > 1.0 and gen_ids:
+                for pid in set(gen_ids):
+                    lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
+            nxt = int(lg.argmax().item())
+            if nxt == eos_id:
+                break
+            gen_ids.append(nxt)
+            beat_tok_count += 1
+            full_dec = self.tok_x.decode(gen_ids, skip_special_tokens=True)
+            if on_token is not None:
+                delta = full_dec[len(emitted_prev):]
+                if delta:
+                    on_token(delta)
+                    emitted_prev = full_dec
+            if on_beat is not None and beat_tokens > 0:
+                chunk_txt = full_dec[beat_start_char:]
+                at_sent = chunk_txt.rstrip().endswith((".", "!", "?", "\n"))
+                if (beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2:
+                    if chunk_txt.strip():
+                        on_beat(chunk_txt.strip(), "walled" if mode == "walled" else "continuing")
+                        beat_start_char = len(full_dec)
+                        beat_tok_count = 0
+            if step >= 12 and "\n\n" in full_dec and mode != "open":
+                break
+            hn_1, k_1, v_1, _ = glimmer_native_block_forward(
+                self.subj, self._inner_x.embed_tokens(torch.tensor([[nxt]], device=self.device)), sk, sv, new_pos_start=pos,
+            )
+            sk = torch.cat([sk, k_1], dim=3)
+            sv = torch.cat([sv, v_1], dim=3)
+            pos += 1
+            lg = glimmer_lm_head_logits(lm_head, hn_1[:, -1, :], cfg_x, cast_fp32=True)[0]
+
+        reply = self.tok_x.decode(gen_ids, skip_special_tokens=True).strip()
+        if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
+            tail = reply[beat_start_char:].strip()
+            if tail:
+                on_beat(tail, "final")
+        self.messages.append({"role": "assistant", "content": reply})
+        self.last_reply = reply
+        return reply
+
+    @torch.no_grad()
+    def probe_binary(self, opt_a: str, opt_b: str, question: str) -> Dict[str, float]:
+        """Prior-subtracted causal log-odds directly from frozen Llama-3.2-3B sitting inside Glimmer's bottleneck."""
+        if not self.moments_px:
+            raise ValueError("No moments ingested yet.")
+        a_ids = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)
+        b_ids = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)
+        ta, tb = int(a_ids[0]), int(b_ids[0])
+        qt = torch.tensor(
+            [self.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)],
+            device=self.device,
+            dtype=torch.long,
+        )
+        lg0, _, _ = self.aud.forward_with_kv(qt, self.kby, self.vby, new_pos_start=1)
+        m0 = float(lg0[0, -1, ta].float() - lg0[0, -1, tb].float())
+
+        def _score(use_rand_q: bool) -> float:
+            kv_ext = self._map_moments_kv(self.moments_px[-self.window_moments:], use_rand_q=use_rand_q)
+            Me = int(kv_ext[0][0].shape[2])
+            sk = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
+            sv = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
+            lg, _, _ = self.aud.forward_with_kv(qt, sk, sv, new_pos_start=1 + Me)
+            return float(lg[0, -1, ta].float() - lg[0, -1, tb].float())
+
+        m_int = _score(False)
+        m_rq = _score(True)
+        return {
+            "opt_a": opt_a.strip(),
+            "opt_b": opt_b.strip(),
+            "prior_margin": m0,
+            "intact_raw": m_int,
+            "intact_prior_subtracted": m_int - m0,
+            "randomQ_prior_subtracted": m_rq - m0,
+        }
+
+
+# =============================================================================
+# 3. Interactive CLI & CPU Interface Smoke Test
+# =============================================================================
+
+def _run_chat_engine_selftest() -> Dict[str, Any]:
+    """Verify every DualStreamEngine method on tiny synthetic Glimmer + Llama models on CPU."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from s5a_glimmer30b_swis import (
+        _TinySyntheticTokenizer,
+        calibrate_glimmer_qmom_fp64,
+        init_glimmer_markov_write_params,
+    )
+
+    dev = torch.device("cpu")
+    subj = make_tiny_glimmer_text_model(num_layers=4, hidden_size=128, intermediate_size=256, num_attention_heads=4, num_key_value_heads=2, head_dim=32, vocab_size=256, seed=7)
+    llama = LlamaForCausalLM(LlamaConfig(vocab_size=220, hidden_size=96, intermediate_size=192, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, bos_token_id=217, eos_token_id=218, pad_token_id=219)).eval()
+    tok_x = _TinySyntheticTokenizer(256, salt=1)
+    tok_y = _TinySyntheticTokenizer(220, salt=7)
+    wp = init_glimmer_markov_write_params(subj, tok_x.encode("\n")[0], use_topdown=True, device=dev).eval()
+    aud = LoRAAuditorGeneric(llama, rank=4, alpha=8.0).eval()
+    texts = [" ".join([f"word{((i + j) % 90)}" for j in range(120)]) for i in range(16)]
+    cal = calibrate_glimmer_qmom_fp64(subj, wp, tok_x, llama, tok_y, texts, dev, target_anchors=96, chunk_words=8, n_chunks=8)
+    eng = DualStreamEngineGlimmer30B.from_in_memory(subj, wp, tok_x, aud, tok_y, cal, dev, window_moments=4)
+
+    eng.ingest_segment("word1 word2 word3 word4 word5")
+    eng.ingest_thought_chunk("word6 word7 word8")
+    concepts = eng.top_concepts(top_k=3)
+    trace = eng.token_level_trace("word1 word2 word3", top_k=2, max_tokens=3)
+    comp = eng.stream_comprehension("word1 word2", min_new_tokens=6, max_new_tokens=10)
+    out_open = eng.stream_subject_output(" word9", mode="open", max_new_tokens=8, beat_tokens=0)
+    out_wall = eng.stream_subject_output(" word9", mode="walled", max_new_tokens=8, beat_tokens=0)
+    probe = eng.probe_binary("word10", "word11", "word1 word2?")
+
+    assert len(eng.moments_px) == 2
+    assert len(trace) == 3 and len(comp) > 0 and len(out_open) > 0 and len(out_wall) > 0
+    assert "intact_prior_subtracted" in probe and "randomQ_prior_subtracted" in probe
+    return {
+        "status": "PASS",
+        "methods_verified": [
+            "ingest_segment", "ingest_thought_chunk", "top_concepts", "token_level_trace",
+            "stream_comprehension", "stream_subject_output(open+walled)", "probe_binary",
+        ],
+        "n_concepts": len(concepts),
+        "n_trace_rows": len(trace),
+        "comp_sample": comp,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="See What I See — Muse Glimmer 1.5 30B + Frozen Llama-3.2-3B Chat CLI")
+    ap.add_argument("--selftest", action="store_true", help="Verify DualStreamEngineGlimmer30B interface on CPU and exit")
+    ap.add_argument("--bundle-dir", type=str, default=str(SWIS_DIR / "results/s5a_glimmer30b"))
+    ap.add_argument("--glimmer-path", type=str, default=None, help="Override path/repo for Muse-Glimmer-1.5-30B")
+    ap.add_argument("--auditor-path", type=str, default=None, help="Override path/repo for unsloth/Llama-3.2-3B")
+    ap.add_argument("--load-in-4bit", action="store_true", help="4-bit NF4 mode for single 24 GB RTX 3090")
+    ap.add_argument("--recalibrate-qmom", action="store_true", help="Recalibrate fp64 Q_l^mom on 4-bit quantized Glimmer")
+    ap.add_argument("--recal-corpus", type=str, default="", help="Optional cached MiniPile texts .pt for --recalibrate-qmom")
+    ap.add_argument("--window-moments", type=int, default=6)
+    ap.add_argument("--gamma", type=float, default=0.8)
+    ap.add_argument("--stem", type=str, default="general")
+    ap.add_argument("--mode", type=str, choices=("open", "walled"), default="open")
+    ap.add_argument("--compare", action="store_true")
+    ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--oneshot", type=str, default=None)
+    ap.add_argument("--token-trace", type=str, default=None)
+    args = ap.parse_args()
+
+    if args.selftest:
+        print(json.dumps(_run_chat_engine_selftest(), indent=2), flush=True)
+        return
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    recal_texts = None
+    if args.recalibrate_qmom and args.recal_corpus:
+        data = torch.load(args.recal_corpus, map_location="cpu", weights_only=False)
+        recal_texts = data["train_texts"] if isinstance(data, dict) and "train_texts" in data else list(data)
+
+    engine = DualStreamEngineGlimmer30B(
+        device,
+        Path(args.bundle_dir),
+        glimmer_path=args.glimmer_path,
+        auditor_path=args.auditor_path,
+        load_in_4bit=args.load_in_4bit,
+        recalibrate_qmom=args.recalibrate_qmom,
+        recal_texts=recal_texts,
+        window_moments=args.window_moments,
+    )
+    use_color = not args.no_color
+    stem = STEM_PRESETS.get(args.stem, args.stem)
+
+    def _run_turn(text: str) -> None:
+        if "||" in text:
+            ctx, q = [p.strip() for p in text.split("||", 1)]
+            engine.ingest_segment(ctx, role="system")
+            engine.ingest_segment(q, role="user")
+            suf = "\nAnswer:"
+        else:
+            engine.ingest_segment(text.strip())
+            suf = "\nAnswer:" if text.strip().endswith("?") else "\n"
+
+        print(_ansi("90", "─" * 78, use_color))
+        print(_ansi("1;36", f"[COMPREHENSION | Llama-3.2-3B on Glimmer 30B | {len(engine.moments_px)}/{engine.window_moments} moments, γ={args.gamma:.2f}]", use_color))
+        print(_ansi("1;34", f"  [TOP CONCEPTS vs random_Q] {_format_concepts(engine.top_concepts(top_k=5))}", use_color))
+        print(_ansi("36", f"  {stem} ", use_color), end="", flush=True)
+        engine.stream_comprehension(
+            stem, gamma=args.gamma, min_new_tokens=20, max_new_tokens=80, use_rand_q=False,
+            on_token=lambda s: print(_ansi("36", s, use_color), end="", flush=True),
+        )
+        print("", flush=True)
+        if args.compare:
+            print(_ansi("90", f"  [random_Q control] {stem} ", use_color), end="", flush=True)
+            engine.stream_comprehension(
+                stem, gamma=args.gamma, min_new_tokens=16, max_new_tokens=56, use_rand_q=True,
+                on_token=lambda s: print(_ansi("90", s, use_color), end="", flush=True),
+            )
+            print("", flush=True)
+
+        print(_ansi("1;32", f"\n[SUBJECT OUTPUT | Glimmer 1.5 30B | mode={args.mode}]", use_color))
+        print("  ", end="", flush=True)
+        engine.stream_subject_output(
+            suf, mode=args.mode, max_new_tokens=200, beat_tokens=0,
+            on_token=lambda s: print(s, end="", flush=True),
+        )
+        print("\n", flush=True)
+
+    if args.token_trace:
+        for r in engine.token_level_trace(args.token_trace, top_k=4, max_tokens=40):
+            print(f"  {r['idx']:3d} | {repr(str(r['token']))[1:-1]:<16s} | {_signal_bar(float(r['peak']))} | {_format_concepts(r['concepts'])}")
+        return
+    if args.oneshot:
+        _run_turn(args.oneshot)
+        return
+
+    print(_ansi("1;35", "\n=== See What I See — Muse Glimmer 1.5 30B + Frozen Llama-3.2-3B Chat ===", use_color))
+    print(f"Precision: {'4-bit NF4 (RTX 3090 mode)' if args.load_in_4bit else 'bf16'} | Window: {engine.window_moments} moments | Type :quit to exit.\n")
+    while True:
+        try:
+            line = input(_ansi("1;33", "You> ", use_color)).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nBye.")
+            break
+        if not line:
+            continue
+        if line in (":quit", ":exit", ":q"):
+            break
+        if line == ":clear":
+            engine.reset_memory()
+            print("[memory cleared]\n")
+            continue
+        if line.startswith(":probe "):
+            parts = [p.strip() for p in line[7:].split("|")]
+            if len(parts) == 3:
+                res = engine.probe_binary(parts[0], parts[1], parts[2])
+                print(json.dumps(res, indent=2))
+            continue
+        _run_turn(line)
+
+
+if __name__ == "__main__":
+    main()
