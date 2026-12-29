@@ -147,6 +147,19 @@ def _chat_special_id(tok, token_str: str) -> Optional[int]:
     return None
 
 
+@torch.no_grad()
+def _phrase_mean_logprob(aud, device: torch.device, q_ids: List[int], opt_ids: List[int], sk, sv, pos_start: int) -> float:
+    """Length-normalized mean log-prob of opt_ids given question prefix q_ids and KV (sk, sv).
+    Reduces exactly to single-token log-odds when len(opt_ids) == 1 (logZ cancels in A - B)."""
+    seq = torch.tensor([q_ids + opt_ids], device=device, dtype=torch.long)
+    lg, _, _ = aud.forward_with_kv(seq, sk, sv, new_pos_start=pos_start)
+    qlen = len(q_ids)
+    logits_slice = lg[0, qlen - 1 : qlen - 1 + len(opt_ids), :].float()
+    logp = F.log_softmax(logits_slice, dim=-1)
+    tgt = torch.tensor(opt_ids, device=device, dtype=torch.long)
+    return float(logp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).mean().item())
+
+
 def _clean_chunk_for_beat(chunk_txt: str) -> str:
     return chunk_txt.replace("<think>", "").replace("</think>", "").strip()
 
@@ -557,27 +570,27 @@ class DualStreamEngine06B:
     def probe_binary(
         self, opt_a: str, opt_b: str, question: str, *, mom_list: Optional[List[List[torch.Tensor]]] = None
     ) -> Dict[str, float]:
-        """Prior-subtracted causal log-odds directly from the Auditor sitting inside the bottleneck."""
+        """Prior-subtracted causal log-odds directly from the Auditor sitting inside the bottleneck (full phrase)."""
         moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
         if not moms:
             raise ValueError("No moments ingested yet.")
         a_ids = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)
         b_ids = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)
-        ta, tb = a_ids[0], b_ids[0]
         q_ids = self.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)
-        qt = torch.tensor([q_ids], device=self.device, dtype=torch.long)
 
         # Static prior (M = empty)
-        lg0, _, _ = self.aud.forward_with_kv(qt, self.kby, self.vby, new_pos_start=1)
-        m0 = float(lg0[0, -1, ta].float() - lg0[0, -1, tb].float())
+        m0 = _phrase_mean_logprob(self.aud, self.device, q_ids, a_ids, self.kby, self.vby, 1) - _phrase_mean_logprob(
+            self.aud, self.device, q_ids, b_ids, self.kby, self.vby, 1
+        )
 
         def score(use_rand_q: bool) -> float:
             kv_ext = self._build_aud_kv_from(moms, use_rand_q=use_rand_q)
             Me = kv_ext[0][0].shape[2]
             sk = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
             sv = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
-            lg, _, _ = self.aud.forward_with_kv(qt, sk, sv, new_pos_start=1 + Me)
-            return float(lg[0, -1, ta].float() - lg[0, -1, tb].float())
+            return _phrase_mean_logprob(self.aud, self.device, q_ids, a_ids, sk, sv, 1 + Me) - _phrase_mean_logprob(
+                self.aud, self.device, q_ids, b_ids, sk, sv, 1 + Me
+            )
 
         m_int = score(False)
         m_rq = score(True)
@@ -960,19 +973,21 @@ class DualStreamEngineInstruct:
         moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
         if not moms:
             raise ValueError("No moments ingested yet.")
-        ta = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)[0]
-        tb = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)[0]
-        qt = torch.tensor([self.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)], device=self.device)
-        lg0, _, _ = self.aud.forward_with_kv(qt, self.kby, self.vby, new_pos_start=1)
-        m0 = float(lg0[0, -1, ta].float() - lg0[0, -1, tb].float())
+        a_ids = self.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)
+        b_ids = self.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)
+        q_ids = self.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)
+        m0 = _phrase_mean_logprob(self.aud, self.device, q_ids, a_ids, self.kby, self.vby, 1) - _phrase_mean_logprob(
+            self.aud, self.device, q_ids, b_ids, self.kby, self.vby, 1
+        )
 
         def score(use_rand_q: bool) -> float:
             kv_ext = self._map_kv(moms, self.cal, self.aud, use_rand_q=use_rand_q, out_dtype=self.out_dtype)
             Me = kv_ext[0][0].shape[2]
             sk = [torch.cat([self.kby[l], kv_ext[0][l]], dim=2) for l in range(self.aud.num_layers)]
             sv = [torch.cat([self.vby[l], kv_ext[1][l]], dim=2) for l in range(self.aud.num_layers)]
-            lg, _, _ = self.aud.forward_with_kv(qt, sk, sv, new_pos_start=1 + Me)
-            return float(lg[0, -1, ta].float() - lg[0, -1, tb].float())
+            return _phrase_mean_logprob(self.aud, self.device, q_ids, a_ids, sk, sv, 1 + Me) - _phrase_mean_logprob(
+                self.aud, self.device, q_ids, b_ids, sk, sv, 1 + Me
+            )
 
         m_int, m_rq = score(False), score(True)
         return {
