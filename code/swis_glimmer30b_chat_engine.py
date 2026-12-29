@@ -141,6 +141,48 @@ class _CPUStreamedNormedEmbedding(nn.Module):
         return self.embed_norm(out_cpu.to(device=self.target_device, dtype=self.out_dtype))
 
 
+def _resolve_model_root(path_or_repo: str | Path, *, skip_vision_shards: bool = True) -> Path:
+    """Resolve a local model directory or download a HuggingFace repo (skipping vision shard 4 when possible)."""
+    p = Path(path_or_repo)
+    if p.exists():
+        return p
+    from huggingface_hub import snapshot_download
+    ignore = ["model-00004-of-00004.safetensors"] if (skip_vision_shards and "INT4" in str(path_or_repo)) else None
+    return Path(snapshot_download(str(path_or_repo), ignore_patterns=ignore))
+
+
+def _dequant_fractional_q4(
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_offset: torch.Tensor,
+    *,
+    group_size: int = 256,
+    out_dtype: torch.dtype = torch.bfloat16,
+    row_chunk: int = 16384,
+) -> torch.Tensor:
+    """
+    Bit-exact unpacker for Meta `Muse-Glimmer-1.5-30B-INT4` (`fractional_q4`, group_size=256).
+    Follows `packed_quant_config.json` exactly:
+      q_even = weight_packed & 0x0F; q_odd = weight_packed >> 4
+      w = ((q.view(N, K // gs, gs) + offset[..., None]) * scale[..., None]).view(N, K).to(out_dtype)
+    Processes `row_chunk` rows at a time to keep CPU RAM low on `[202048, 6656]` embed/lm_head.
+    """
+    N, K_half = int(weight_packed.shape[0]), int(weight_packed.shape[1])
+    K = K_half * 2
+    n_groups = K // group_size
+    out = torch.empty((N, K), dtype=out_dtype, device="cpu")
+    for s in range(0, N, row_chunk):
+        e = min(N, s + row_chunk)
+        wp = weight_packed[s:e]
+        q_even = (wp & 0x0F).to(torch.float32)
+        q_odd = (wp >> 4).to(torch.float32)
+        q = torch.stack([q_even, q_odd], dim=-1).reshape(e - s, n_groups, group_size)
+        off = weight_offset[s:e].to(torch.float32).unsqueeze(-1)
+        sc = weight_scale[s:e].to(torch.float32).unsqueeze(-1)
+        out[s:e] = ((q + off) * sc).reshape(e - s, K).to(dtype=out_dtype)
+    return out
+
+
 def _quantize_linear_to_nf4(weight_cpu_bf16: torch.Tensor, device: torch.device, compute_dtype: torch.dtype) -> nn.Module:
     """Convert a merged CPU linear weight tensor into a `bitsandbytes` 4-bit NF4 double-quant module on GPU."""
     try:
@@ -177,16 +219,21 @@ def load_glimmer30b_4bit_merged(
     cpu_offload_embed: bool = True,
 ) -> Tuple[MuseGlimmerTextCausalLM, MarkovWriteParams, Dict[str, Any]]:
     """
-    Streaming 4-bit NF4 loader for `Muse-Glimmer-1.5-30B` + `c4_glimmer30b_lora.pt` fitting in ~16.2 GB VRAM:
+    Streaming 4-bit NF4 loader for `Muse-Glimmer-1.5-30B` (both BF16 AND `Muse-Glimmer-1.5-30B-INT4`
+    packed `fractional_q4` safetensors!) + `c4_glimmer30b_lora.pt` fitting in ~16.2 GB VRAM:
       - Streams safetensors shards on CPU one tensor at a time (never holds 56 GB on GPU!).
+      - Auto-detects `fractional_q4` (`weight_packed` + `weight_scale` + `weight_offset`, group_size=256)
+        and dequantizes bit-for-bit per Meta's `packed_quant_config.json`, skipping vision shard 4.
       - Merges C4 LoRA `(lora_B @ lora_A) * scale` into each linear weight on CPU BEFORE NF4 quantization.
       - Places all 52 layers' attention/MLP linears in NF4 on GPU (`~13.5 GB`), `lm_head` in `bf16`
         (`2.69 GB`), and `embed_tokens` in CPU RAM (`0.0 GB` VRAM, zero speed impact at lookup!).
     """
     from safetensors import safe_open
 
-    root = Path(glimmer_path)
+    root = _resolve_model_root(glimmer_path, skip_vision_shards=True)
     cfg_raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    qcfg = cfg_raw.get("quantization_config") or cfg_raw.get("text_config", {}).get("quantization_config") or {}
+    q4_group_size = int(qcfg.get("group_size", 256))
     text_cfg = MuseGlimmerTextConfigLite.from_dict(cfg_raw)
 
     ck = torch.load(subj_bundle_path, map_location="cpu", weights_only=False)
@@ -204,12 +251,25 @@ def load_glimmer30b_4bit_merged(
         with safe_open(str(single), framework="pt", device="cpu") as f:
             weight_map = {k: "model.safetensors" for k in f.keys()}
 
-    key_to_shard: Dict[str, Tuple[str, str]] = {}
-    for ckpt_k, shard_name in weight_map.items():
+    def _map_text_key(ckpt_k: str) -> Optional[str]:
         if ckpt_k.startswith("model.language_model."):
-            key_to_shard["model." + ckpt_k[len("model.language_model."):]] = (shard_name, ckpt_k)
-        elif ckpt_k.startswith(("lm_head.", "model.embed_tokens.", "model.layers.", "model.norm.")):
-            key_to_shard[ckpt_k] = (shard_name, ckpt_k)
+            return "model." + ckpt_k[len("model.language_model."):]
+        if ckpt_k.startswith(("lm_head.", "model.embed_tokens.", "model.layers.", "model.norm.")):
+            return ckpt_k
+        return None
+
+    # Separate plain tensors vs fractional_q4 packed triples (.weight_packed/.weight_scale/.weight_offset)
+    plain_by_shard: Dict[str, List[Tuple[str, str]]] = {}
+    packed_triples: Dict[str, Dict[str, Tuple[str, str]]] = {}
+    for ckpt_k, shard_name in weight_map.items():
+        dst_k = _map_text_key(ckpt_k)
+        if dst_k is None:
+            continue
+        if dst_k.endswith((".weight_packed", ".weight_scale", ".weight_offset")):
+            base, suf = dst_k.rsplit(".", 1)
+            packed_triples.setdefault(base + ".weight", {})[suf] = (shard_name, ckpt_k)
+        else:
+            plain_by_shard.setdefault(shard_name, []).append((dst_k, ckpt_k))
 
     # Materialize lightweight non-linear parts on CPU/GPU first
     model.to(dtype=compute_dtype)
@@ -217,10 +277,6 @@ def load_glimmer30b_4bit_merged(
     inv_freq, attn_scaling = model.model.rotary_emb.compute_default_rope_parameters(text_cfg)
     model.model.rotary_emb.inv_freq = inv_freq.to(device=device)
     model.model.rotary_emb.attention_scaling = attn_scaling
-
-    shard_groups: Dict[str, List[Tuple[str, str]]] = {}
-    for dst_k, (shard_name, ckpt_k) in key_to_shard.items():
-        shard_groups.setdefault(shard_name, []).append((dst_k, ckpt_k))
 
     # Build lookup from linear weight key -> (parent_module, attr_name, lora_prefix)
     quant_targets: Dict[str, Tuple[nn.Module, str, str]] = {}
@@ -235,23 +291,54 @@ def load_glimmer30b_4bit_merged(
 
     param_map = dict(model.named_parameters())
     n_nf4 = 0
+    n_q4_unpacked = 0
+
+    def _apply_weight(dst_k: str, w_cpu: torch.Tensor) -> None:
+        nonlocal n_nf4
+        if dst_k in quant_targets:
+            parent, attr, prefix = quant_targets[dst_k]
+            w = w_cpu.to(dtype=compute_dtype)
+            ka, kb = f"{prefix}.lora_A", f"{prefix}.lora_B"
+            if ka in lora_sd and kb in lora_sd:
+                delta = (lora_sd[kb].float() @ lora_sd[ka].float()) * lora_scale
+                w = (w.float() + delta).to(dtype=compute_dtype)
+            setattr(parent, attr, _quantize_linear_to_nf4(w, device, compute_dtype))
+            n_nf4 += 1
+        elif dst_k in param_map:
+            param_map[dst_k].copy_(w_cpu.to(dtype=param_map[dst_k].dtype))
+
     with torch.no_grad():
-        for shard_name, pairs in sorted(shard_groups.items()):
+        # 1) Plain unquantized tensors (norms, and all weights on BF16 checkpoints)
+        for shard_name, pairs in sorted(plain_by_shard.items()):
             with safe_open(str(root / shard_name), framework="pt", device="cpu") as f:
                 for dst_k, ckpt_k in pairs:
                     t = f.get_tensor(ckpt_k)
-                    if dst_k in quant_targets:
-                        parent, attr, prefix = quant_targets[dst_k]
-                        w = t.to(dtype=compute_dtype)
-                        ka, kb = f"{prefix}.lora_A", f"{prefix}.lora_B"
-                        if ka in lora_sd and kb in lora_sd:
-                            delta = (lora_sd[kb].float() @ lora_sd[ka].float()) * lora_scale
-                            w = (w.float() + delta).to(dtype=compute_dtype)
-                        setattr(parent, attr, _quantize_linear_to_nf4(w, device, compute_dtype))
-                        n_nf4 += 1
-                    elif dst_k in param_map:
-                        param_map[dst_k].copy_(t.to(dtype=param_map[dst_k].dtype))
+                    _apply_weight(dst_k, t)
                     del t
+
+        # 2) Packed fractional_q4 tensors (Muse-Glimmer-1.5-30B-INT4), grouped by shard to minimize disk re-opens
+        if packed_triples:
+            shard_handles: Dict[str, Any] = {}
+            needed_shards = sorted({sh for d in packed_triples.values() for (sh, _) in d.values()})
+            try:
+                for sh in needed_shards:
+                    shard_handles[sh] = safe_open(str(root / sh), framework="pt", device="cpu")
+                for dst_k, spec in sorted(packed_triples.items()):
+                    if not all(k in spec for k in ("weight_packed", "weight_scale", "weight_offset")):
+                        continue
+                    sh_p, k_p = spec["weight_packed"]
+                    sh_s, k_s = spec["weight_scale"]
+                    sh_o, k_o = spec["weight_offset"]
+                    wp_t = shard_handles[sh_p].get_tensor(k_p)
+                    ws_t = shard_handles[sh_s].get_tensor(k_s)
+                    wo_t = shard_handles[sh_o].get_tensor(k_o)
+                    w_bf16 = _dequant_fractional_q4(wp_t, ws_t, wo_t, group_size=q4_group_size, out_dtype=compute_dtype)
+                    del wp_t, ws_t, wo_t
+                    _apply_weight(dst_k, w_bf16)
+                    del w_bf16
+                    n_q4_unpacked += 1
+            finally:
+                shard_handles.clear()
 
     # Move small norms + lm_head to GPU; stream embed_tokens from CPU to save 2.69 GB VRAM!
     for lay in model.model.layers:
@@ -284,7 +371,12 @@ def load_glimmer30b_4bit_merged(
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return model, wp, {"quantized_linears_nf4": n_nf4, "cpu_offload_embed": cpu_offload_embed, "bundle_meta": ck.get("meta", {})}
+    return model, wp, {
+        "quantized_linears_nf4": n_nf4,
+        "fractional_q4_unpacked": n_q4_unpacked,
+        "cpu_offload_embed": cpu_offload_embed,
+        "bundle_meta": ck.get("meta", {}),
+    }
 
 
 def load_llama_auditor_4bit(
@@ -391,11 +483,21 @@ class DualStreamEngineGlimmer30B:
                     raise
                 from transformers import PreTrainedTokenizerFast
                 p = Path(path_str)
-                cfg_t = json.loads((p / "tokenizer_config.json").read_text()) if (p / "tokenizer_config.json").exists() else {}
+                if p.exists():
+                    tok_file = str(p / "tokenizer.json")
+                    cfg_file = p / "tokenizer_config.json"
+                    cfg_t = json.loads(cfg_file.read_text()) if cfg_file.exists() else {}
+                else:
+                    from huggingface_hub import hf_hub_download
+                    tok_file = hf_hub_download(path_str, "tokenizer.json")
+                    try:
+                        cfg_t = json.loads(Path(hf_hub_download(path_str, "tokenizer_config.json")).read_text())
+                    except Exception:
+                        cfg_t = {}
                 def _ts(v):
                     return v.get("content") if isinstance(v, dict) else v
                 tk = PreTrainedTokenizerFast(
-                    tokenizer_file=str(p / "tokenizer.json"),
+                    tokenizer_file=tok_file,
                     bos_token=_ts(cfg_t.get("bos_token")),
                     eos_token=_ts(cfg_t.get("eos_token")),
                     pad_token=_ts(cfg_t.get("pad_token")),
@@ -889,12 +991,25 @@ def _run_chat_engine_selftest() -> Dict[str, Any]:
     assert len(eng.moments_px) == 2
     assert len(trace) == 3 and len(comp) > 0 and len(out_open) > 0 and len(out_wall) > 0
     assert "intact_prior_subtracted" in probe and "randomQ_prior_subtracted" in probe
+    # Verify bit-exact fractional_q4 unpacker against Meta's packed_quant_config.json reference formula
+    rng_q = torch.Generator().manual_seed(42)
+    q_ref = torch.randint(0, 16, (8, 512), generator=rng_q, dtype=torch.uint8)
+    wp_ref = (q_ref[:, 0::2] | (q_ref[:, 1::2] << 4)).contiguous()
+    ws_ref = torch.randn((8, 2), generator=rng_q, dtype=torch.float16).abs() + 0.01
+    wo_ref = torch.randn((8, 2), generator=rng_q, dtype=torch.float16)
+    expected = ((q_ref.float().view(8, 2, 256) + wo_ref.float()[..., None]) * ws_ref.float()[..., None]).view(8, 512).to(torch.bfloat16)
+    actual = _dequant_fractional_q4(wp_ref, ws_ref, wo_ref, group_size=256, out_dtype=torch.bfloat16, row_chunk=3)
+    q4_err = float((actual.float() - expected.float()).abs().max().item())
+    assert q4_err == 0.0, f"fractional_q4 unpacker mismatch: {q4_err}"
+
     return {
         "status": "PASS",
         "methods_verified": [
             "ingest_segment", "ingest_thought_chunk", "top_concepts", "token_level_trace",
             "stream_comprehension", "stream_subject_output(open+walled)", "probe_binary",
+            "fractional_q4_dequant",
         ],
+        "fractional_q4_max_err": q4_err,
         "n_concepts": len(concepts),
         "n_trace_rows": len(trace),
         "comp_sample": comp,

@@ -334,7 +334,8 @@ def main() -> None:
     ap.add_argument("--bundle-dir", type=str, default=str(SWIS_DIR / "results/chat_qwen3_06b_instruct"))
     ap.add_argument("--glimmer-path", type=str, default=None)
     ap.add_argument("--auditor-path", type=str, default=None)
-    ap.add_argument("--load-in-4bit", action="store_true", help="4-bit NF4 loader for --preset glimmer30b on 1x RTX 3090")
+    ap.add_argument("--load-in-4bit", action="store_true", help="4-bit NF4 loader for --preset glimmer30b on 1x RTX 3090 (supports BF16 & INT4 safetensors)")
+    ap.add_argument("--recalibrate-qmom", action="store_true", help="One-time fp64 Q_l^mom recalibration on 4-bit/INT4 Glimmer (~2 min on 3090, cached)")
     ap.add_argument("--no-think", action="store_true")
     ap.add_argument("--window-moments", type=int, default=8)
     ap.add_argument("--host", type=str, default="127.0.0.1")
@@ -353,7 +354,8 @@ def main() -> None:
         engine = DualStreamEngineGlimmer30B(
             device, Path(args.bundle_dir),
             glimmer_path=args.glimmer_path, auditor_path=args.auditor_path,
-            load_in_4bit=args.load_in_4bit, window_moments=args.window_moments,
+            load_in_4bit=args.load_in_4bit, recalibrate_qmom=args.recalibrate_qmom,
+            window_moments=args.window_moments,
         )
         summary = f"Subject: Muse Glimmer 1.5 30B C4 ({'4-bit' if args.load_in_4bit else 'bf16'}) | Auditor: Frozen Llama-3.2-3B Q_l^mom"
     else:
