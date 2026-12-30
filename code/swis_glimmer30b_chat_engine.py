@@ -141,14 +141,15 @@ class _CPUStreamedNormedEmbedding(nn.Module):
         return self.embed_norm(out_cpu.to(device=self.target_device, dtype=self.out_dtype))
 
 
-def _resolve_model_root(path_or_repo: str | Path, *, skip_vision_shards: bool = True) -> Path:
-    """Resolve a local model directory or download a HuggingFace repo (skipping vision shard 4 when possible)."""
+def _resolve_model_root(path_or_repo: str | Path) -> Path:
+    """Require an existing local model directory (never triggers implicit network downloads)."""
     p = Path(path_or_repo)
     if p.exists():
         return p
-    from huggingface_hub import snapshot_download
-    ignore = ["model-00004-of-00004.safetensors"] if (skip_vision_shards and "INT4" in str(path_or_repo)) else None
-    return Path(snapshot_download(str(path_or_repo), ignore_patterns=ignore))
+    raise FileNotFoundError(
+        f"Local model directory not found: {p}\n"
+        f"This script never auto-downloads weights. Download the model locally first and pass its path via --glimmer-path / --auditor-path."
+    )
 
 
 def _dequant_fractional_q4(
@@ -230,7 +231,7 @@ def load_glimmer30b_4bit_merged(
     """
     from safetensors import safe_open
 
-    root = _resolve_model_root(glimmer_path, skip_vision_shards=True)
+    root = _resolve_model_root(glimmer_path)
     cfg_raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
     qcfg = cfg_raw.get("quantization_config") or cfg_raw.get("text_config", {}).get("quantization_config") or {}
     q4_group_size = int(qcfg.get("group_size", 256))
@@ -389,7 +390,7 @@ def load_llama_auditor_4bit(
     """Load `Llama-3.2-3B` Auditor in 4-bit NF4 (~2.2 GB VRAM) with bundle LoRA + `b_mem` + fp16 `Q_l^{mom}`."""
     from transformers import BitsAndBytesConfig
 
-    p_str = str(auditor_path)
+    p_str = str(_resolve_model_root(auditor_path))
     bnb_cfg = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
@@ -401,7 +402,7 @@ def load_llama_auditor_4bit(
         p_str,
         quantization_config=bnb_cfg,
         device_map={"": device},
-        local_files_only=Path(p_str).exists(),
+        local_files_only=True,
     )
     aud = LoRAAuditorGeneric(
         base_y,
@@ -475,25 +476,16 @@ class DualStreamEngineGlimmer30B:
         del ck_s_meta, ck_a_meta
 
         def _load_tok_safe(path_str: str):
-            local_only = Path(path_str).exists()
+            p = _resolve_model_root(path_str)
             try:
-                return AutoTokenizer.from_pretrained(path_str, local_files_only=local_only)
+                return AutoTokenizer.from_pretrained(str(p), local_files_only=True)
             except ValueError as e:
                 if "TokenizersBackend" not in str(e) and "does not exist" not in str(e):
                     raise
                 from transformers import PreTrainedTokenizerFast
-                p = Path(path_str)
-                if p.exists():
-                    tok_file = str(p / "tokenizer.json")
-                    cfg_file = p / "tokenizer_config.json"
-                    cfg_t = json.loads(cfg_file.read_text()) if cfg_file.exists() else {}
-                else:
-                    from huggingface_hub import hf_hub_download
-                    tok_file = hf_hub_download(path_str, "tokenizer.json")
-                    try:
-                        cfg_t = json.loads(Path(hf_hub_download(path_str, "tokenizer_config.json")).read_text())
-                    except Exception:
-                        cfg_t = {}
+                tok_file = str(p / "tokenizer.json")
+                cfg_file = p / "tokenizer_config.json"
+                cfg_t = json.loads(cfg_file.read_text()) if cfg_file.exists() else {}
                 def _ts(v):
                     return v.get("content") if isinstance(v, dict) else v
                 tk = PreTrainedTokenizerFast(
@@ -523,7 +515,7 @@ class DualStreamEngineGlimmer30B:
             self.wp, _ = apply_s5a_subject_bundle(self.subj, subj_b, device, merge_lora=True)
             print(f"[init] Loading Frozen Cross-Tokenizer Llama-3.2-3B Auditor (bf16) from {a_repo}...", flush=True)
             aud_base = AutoModelForCausalLM.from_pretrained(
-                a_repo, dtype=self.out_dtype, local_files_only=Path(a_repo).exists()
+                str(_resolve_model_root(a_repo)), dtype=self.out_dtype, local_files_only=True
             ).to(device)
             self.aud, self.cal, _ = apply_s5a_auditor_bundle(aud_base, aud_b, device)
 
