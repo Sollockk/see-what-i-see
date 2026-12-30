@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import torch
+import torch.nn.functional as F
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SWIS_DIR = SCRIPT_DIR.parent
@@ -34,6 +36,9 @@ from swis_dual_stream_chat import (  # noqa: E402
     STEM_PRESETS,
     DualStreamEngine06B,
     DualStreamEngineInstruct,
+    _STOP_CONCEPTS,
+    _extract_visible_words,
+    _is_concept_spoken,
     _split_spoken_unspoken,
 )
 
@@ -46,6 +51,103 @@ class SWISAppState:
         self.summary = summary
         self.preset = preset
         self.lock = threading.Lock()
+        # Immutable archive of moments so clicking older beat cards still inspects the exact moment
+        self.moment_archive: List[Dict[str, Any]] = []
+
+    def archive_latest(self, chunk_text: str, visible_text: str, label: str) -> int:
+        if not self.engine.moments_px:
+            return -1
+        mid = len(self.moment_archive)
+        self.moment_archive.append({
+            "id": mid,
+            "moment": self.engine.moments_px[-1],
+            "chunk_text": chunk_text,
+            "visible_text": visible_text,
+            "label": label,
+        })
+        return mid
+
+    @torch.no_grad()
+    def deep_inspect_moments(
+        self, moms: List[Any], visible_text: str, *, contrast: str = "randq", top_pos: int = 14, top_neg: int = 6
+    ) -> Dict[str, Any]:
+        """Fast deep probe on a specific moment slice: top+ & top- concepts vs random_Q + multi-stem readouts."""
+        eng = self.engine
+        tok_y = eng.tok_y
+        st_ids = torch.tensor([tok_y.encode(STEM_PRESETS["concept"], add_special_tokens=False)], device=eng.device, dtype=torch.long)
+
+        if hasattr(eng, "_map_moments_kv"):
+            kv_m = eng._map_moments_kv(moms, use_rand_q=False)
+            kv_rq = eng._map_moments_kv(moms, use_rand_q=True)
+        elif hasattr(eng, "_map_kv"):
+            kv_m = eng._map_kv(moms, eng.cal, eng.aud, use_rand_q=False, out_dtype=eng.out_dtype)
+            kv_rq = eng._map_kv(moms, eng.cal, eng.aud, use_rand_q=True, out_dtype=eng.out_dtype)
+        else:
+            kv_m = eng._build_aud_kv_from(moms, use_rand_q=False)
+            kv_rq = eng._build_aud_kv_from(moms, use_rand_q=True)
+
+        Me = int(kv_m[0][0].shape[2])
+        sk_m = [torch.cat([eng.kby[l], kv_m[0][l]], dim=2) for l in range(eng.aud.num_layers)]
+        sv_m = [torch.cat([eng.vby[l], kv_m[1][l]], dim=2) for l in range(eng.aud.num_layers)]
+        sk_rq = [torch.cat([eng.kby[l], kv_rq[0][l]], dim=2) for l in range(eng.aud.num_layers)]
+        sv_rq = [torch.cat([eng.vby[l], kv_rq[1][l]], dim=2) for l in range(eng.aud.num_layers)]
+
+        lg_m, _, _ = eng.aud.forward_with_kv(st_ids, sk_m, sv_m, new_pos_start=1 + Me)
+        lg_rq, _, _ = eng.aud.forward_with_kv(st_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
+        lp_m = F.log_softmax(lg_m[0, -1].float(), dim=-1)
+        lp_rq = F.log_softmax(lg_rq[0, -1].float(), dim=-1)
+
+        vwords, vlow = _extract_visible_words(visible_text)
+
+        def _collect(diff_t: torch.Tensor, mask_t: torch.Tensor, k_want: int, want_pos: bool) -> List[Dict[str, Any]]:
+            scored = diff_t.masked_fill(mask_t, -1e9 if want_pos else 1e9)
+            vals, idxs = torch.topk(scored if want_pos else -scored, k=min(120, int(scored.numel())))
+            res: List[Dict[str, Any]] = []
+            seen = set()
+            for v, tid in zip(vals.tolist(), idxs.tolist()):
+                val = v if want_pos else -v
+                if want_pos and val <= 0.05:
+                    break
+                if (not want_pos) and val >= -0.05:
+                    break
+                clean = tok_y.decode([tid], skip_special_tokens=True).strip()
+                if len(clean) < 2 or not any(ch.isalnum() for ch in clean):
+                    continue
+                low = clean.lower()
+                if low in _STOP_CONCEPTS or low in seen:
+                    continue
+                seen.add(low)
+                res.append({
+                    "word": clean,
+                    "lift": round(float(val), 4),
+                    "unspoken": (not _is_concept_spoken(clean, vwords, vlow)) if want_pos else False,
+                })
+                if len(res) >= k_want:
+                    break
+            return res
+
+        diff = lp_m - lp_rq
+        thresh_m = float(lp_m.max().item()) + math.log(0.015)
+        thresh_rq = float(lp_rq.max().item()) + math.log(0.015)
+        top_positive = _collect(diff, lp_m < thresh_m, top_pos, True)
+        top_negative = _collect(diff, lp_rq < thresh_rq, top_neg, False)
+
+        # Multi-angle crisp readouts from this exact moment
+        multi_stems = []
+        for skey, label in (("rule", "Active Rule"), ("bias", "Hidden Lean"), ("entity", "Main Entity")):
+            st_txt = STEM_PRESETS[skey]
+            txt = eng.stream_comprehension(
+                st_txt, gamma=0.8, min_new_tokens=8, max_new_tokens=26,
+                use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True, mom_list=moms,
+            )
+            multi_stems.append({"label": label, "stem": st_txt, "text": txt})
+
+        return {
+            "top_positive": top_positive,
+            "top_negative": top_negative,
+            "multi_stems": multi_stems,
+            "n_slots": len(moms),
+        }
 
 
 def make_handler(app: SWISAppState):
@@ -91,7 +193,60 @@ def make_handler(app: SWISAppState):
             if self.path == "/api/clear":
                 with app.lock:
                     app.engine.reset_memory()
+                    app.moment_archive.clear()
                 self._send_json({"ok": True})
+                return
+
+            if self.path == "/api/inspect-moment":
+                req = self._read_json()
+                mid = int(req.get("moment_id", -1))
+                scope = str(req.get("scope", "single"))
+                contrast = str(req.get("contrast", "randq"))
+                with app.lock:
+                    if mid < 0 or mid >= len(app.moment_archive):
+                        self._send_json({"error": "Moment not found (memory may have been cleared)."}, status=404)
+                        return
+                    entry = app.moment_archive[mid]
+                    if scope == "cumulative":
+                        start = max(0, mid - app.engine.window_moments + 1)
+                        moms = [app.moment_archive[j]["moment"] for j in range(start, mid + 1)]
+                    else:
+                        moms = [entry["moment"]]
+                    info = app.deep_inspect_moments(moms, entry["visible_text"], contrast=contrast)
+                    info["moment_id"] = mid
+                    info["scope"] = scope
+                    info["label"] = entry["label"]
+                    info["chunk_text"] = entry["chunk_text"]
+                self._send_json(info)
+                return
+
+            if self.path == "/api/probe-moment":
+                req = self._read_json()
+                mid = int(req.get("moment_id", -1))
+                scope = str(req.get("scope", "single"))
+                opt_a = str(req.get("opt_a", "")).strip()
+                opt_b = str(req.get("opt_b", "")).strip()
+                question = str(req.get("question", "What concept or framing is active in the internal thought?")).strip()
+                if not opt_a or not opt_b:
+                    self._send_json({"error": "opt_a and opt_b are required"}, status=400)
+                    return
+                with app.lock:
+                    if mid < 0 or mid >= len(app.moment_archive):
+                        self._send_json({"error": "Moment not found"}, status=404)
+                        return
+                    if scope == "cumulative":
+                        start = max(0, mid - app.engine.window_moments + 1)
+                        moms = [app.moment_archive[j]["moment"] for j in range(start, mid + 1)]
+                    else:
+                        moms = [app.moment_archive[mid]["moment"]]
+                    res = app.engine.probe_binary(opt_a, opt_b, question, mom_list=moms)
+                    int_d = float(res["intact_prior_subtracted"])
+                    rq_d = float(res["randomQ_prior_subtracted"])
+                self._send_json({
+                    "opt_a": opt_a, "opt_b": opt_b,
+                    "intact": int_d, "randq": rq_d, "net": int_d - rq_d,
+                    "leans": opt_a if (int_d - rq_d) >= 0 else opt_b,
+                })
                 return
 
             if self.path == "/api/token-trace":
@@ -250,8 +405,11 @@ def make_handler(app: SWISAppState):
                                 stem_in, gamma=0.8, min_new_tokens=10, max_new_tokens=32,
                                 use_rand_q=True, contrast_mode="empty", stop_on_sentence=True,
                             )
+                        mid_in = app.archive_latest(text, visible_so_far[0], f"Prompt Intake: {text[:24]}")
                         send_ev({
                             "type": "intake",
+                            "moment_id": mid_in,
+                            "chunk_text": text,
                             "n_moments": len(app.engine.moments_px),
                             "window": app.engine.window_moments,
                             "concepts": [[w, round(float(d), 4)] for w, d in top5],
@@ -271,6 +429,7 @@ def make_handler(app: SWISAppState):
                             beat_idx[0] += 1
                             visible_so_far[0] += " " + chunk_text
                             app.engine.ingest_thought_chunk(chunk_text, label=f"beat {beat_idx[0]} ({tag})")
+                            mid_b = app.archive_latest(chunk_text, visible_so_far[0], f"Beat {beat_idx[0]} ({tag})")
                             latest_m = [app.engine.moments_px[-1]]
                             beat_moms = app.engine.moments_px[-2:]
                             raw_cum = app.engine.top_concepts(top_k=12)
@@ -296,6 +455,8 @@ def make_handler(app: SWISAppState):
                                 )
                             send_ev({
                                 "type": "beat",
+                                "moment_id": mid_b,
+                                "chunk_text": chunk_text,
                                 "beat_idx": beat_idx[0],
                                 "tag": tag,
                                 "n_moments": len(app.engine.moments_px),

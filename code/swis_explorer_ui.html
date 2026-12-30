@@ -130,8 +130,9 @@
   }
   .badge {
     display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px;
-    font-family: var(--mono); font-weight: 600;
+    font-family: var(--mono); font-weight: 600; cursor: pointer; transition: filter 0.12s, transform 0.08s;
   }
+  .badge:hover { filter: brightness(1.25); transform: translateY(-1px); }
   .badge.concept { background: var(--cyan-dim); color: #bae6fd; border: 1px solid rgba(56,189,248,0.28); }
   .badge.unspoken { background: var(--gold-dim); color: #fde68a; border: 1px solid rgba(251,191,36,0.45); }
   .badge.rolling { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.22); }
@@ -139,11 +140,26 @@
   .row-lbl { font-size: 10px; font-family: var(--mono); color: var(--muted); text-transform: uppercase; min-width: 96px; }
   .narration {
     background: #0b1422; border-left: 3px solid var(--cyan); padding: 7px 10px;
-    border-radius: 4px; color: #e0f2fe; font-size: 13px;
+    border-radius: 4px; color: #e0f2fe; font-size: 13px; cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
   }
+  .narration:hover { background: #102036; border-left-color: var(--gold); }
   .narration.randq {
-    border-left-color: #475569; color: var(--muted); font-size: 12px; background: #0c101a;
+    border-left-color: #475569; color: var(--muted); font-size: 12px; background: #0c101a; cursor: default;
   }
+  .narration.randq:hover { background: #0c101a; border-left-color: #475569; }
+  .deep-drawer {
+    margin-top: 4px; padding: 10px 12px; background: #090e18; border: 1px solid rgba(56,189,248,0.35);
+    border-radius: 8px; display: none; flex-direction: column; gap: 9px;
+  }
+  .deep-drawer.open { display: flex; }
+  .mini-btn {
+    background: #162033; color: var(--cyan); border: 1px solid rgba(56,189,248,0.35);
+    padding: 3px 8px; border-radius: 6px; font-family: var(--mono); font-size: 11px; cursor: pointer;
+  }
+  .mini-btn:hover { background: var(--cyan-dim); color: #fff; }
+  .mini-btn.gold { color: var(--gold); border-color: rgba(251,191,36,0.4); }
+  .bar-fg.neg { background: linear-gradient(90deg, #b91c1c, #f87171); }
   .gauge-row {
     display: grid; grid-template-columns: 165px 1fr 78px; align-items: center; gap: 8px;
     font-family: var(--mono); font-size: 11px;
@@ -445,6 +461,117 @@ function updateSparklines(label, watches) {
   box.innerHTML = html;
 }
 
+function openInMicroscope(chunkText) {
+  if (!chunkText) return;
+  document.getElementById("microInput").value = chunkText;
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+  document.querySelectorAll(".tab-view").forEach(v => v.classList.remove("active"));
+  document.querySelector('.tab-btn[data-tab="microscope"]').classList.add("active");
+  document.getElementById("tab-microscope").classList.add("active");
+  document.getElementById("btnScanTokens").click();
+}
+
+function quickWatchConcept(word) {
+  const inp = document.getElementById("watchInput");
+  inp.value = `${word} | neutral`;
+  inp.focus();
+  inp.select();
+}
+
+async function loadDeepInspect(drawer, momentId, scope, chunkText) {
+  drawer.innerHTML = `<div style="color:var(--cyan);font-family:var(--mono);font-size:12px;">Deep-probing moment #${momentId + 1} (${scope})...</div>`;
+  try {
+    const resp = await fetch("/api/inspect-moment", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        moment_id: momentId,
+        scope,
+        contrast: document.getElementById("ctrlContrast").value,
+      }),
+    });
+    const d = await resp.json();
+    if (d.error) { drawer.innerHTML = `<span style="color:var(--red);">${esc(d.error)}</span>`; return; }
+
+    const maxPos = Math.max(2.0, ...(d.top_positive || []).map(x => x.lift));
+    const posBars = (d.top_positive || []).map(x => {
+      const pct = Math.min(100, Math.max(4, x.lift / maxPos * 100));
+      return `
+        <div class="bar-item" style="cursor:pointer;" title="Click to stage '${esc(x.word)}' in Watch bar" onclick="quickWatchConcept('${esc(x.word).replace(/'/g, "\\'")}')">
+          <span style="color:${x.unspoken ? 'var(--gold)' : '#e2e8f0'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${x.unspoken ? '★ ' : ''}${esc(x.word)}</span>
+          <div class="bar-bg"><div class="bar-fg ${x.unspoken ? 'unspoken' : ''}" style="width:${pct}%;"></div></div>
+          <span style="text-align:right;color:${x.unspoken ? 'var(--gold)' : 'var(--cyan)'};">+${x.lift.toFixed(2)}</span>
+        </div>`;
+    }).join("");
+
+    const maxNeg = Math.max(1.5, ...(d.top_negative || []).map(x => Math.abs(x.lift)));
+    const negBars = (d.top_negative || []).map(x => {
+      const pct = Math.min(100, Math.max(4, Math.abs(x.lift) / maxNeg * 100));
+      return `
+        <div class="bar-item">
+          <span style="color:#fca5a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.word)}</span>
+          <div class="bar-bg"><div class="bar-fg neg" style="width:${pct}%;"></div></div>
+          <span style="text-align:right;color:var(--red);">${x.lift.toFixed(2)}</span>
+        </div>`;
+    }).join("");
+
+    const stemsHtml = (d.multi_stems || []).map(s => `
+      <div style="font-size:12px;background:#0c1424;padding:5px 8px;border-radius:5px;border-left:2px solid var(--purple);">
+        <span style="font-family:var(--mono);color:var(--purple);font-size:10px;text-transform:uppercase;">${esc(s.label)}:</span>
+        <span style="color:var(--muted);"> ${esc(s.stem)}</span> <strong style="color:#f1f5f9;">${esc(s.text)}</strong>
+      </div>`).join("");
+
+    drawer.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <div style="display:flex;gap:5px;">
+          <button class="mini-btn js-scope" data-scope="single" style="${scope==='single'?'background:var(--cyan-dim);color:#fff;':''}">This Moment (M${momentId+1})</button>
+          <button class="mini-btn js-scope" data-scope="cumulative" style="${scope==='cumulative'?'background:var(--cyan-dim);color:#fff;':''}">Cumulative (M1..${momentId+1})</button>
+        </div>
+        <button class="mini-btn gold js-micro">Scan Beat Tokens in Microscope &rarr;</button>
+      </div>
+      <div style="font-family:var(--mono);font-size:11px;color:var(--muted);">Source text compressed into this moment: <span style="color:#cbd5e1;">${esc((d.chunk_text||chunkText||"").slice(0, 140))}</span></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--cyan);margin-bottom:4px;text-transform:uppercase;">Top Lifted Concepts (+nats vs randQ, ★ unspoken)</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">${posBars || '<span style="color:var(--muted);font-size:11px;">None</span>'}</div>
+        </div>
+        <div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--red);margin-bottom:4px;text-transform:uppercase;">Suppressed Concepts (−nats vs randQ)</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">${negBars || '<span style="color:var(--muted);font-size:11px;">None</span>'}</div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;">Multi-Angle Bottleneck Readouts</div>
+          <div style="display:flex;flex-direction:column;gap:4px;">${stemsHtml}</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:8px;">
+        <input class="watch-input js-pa" placeholder="Option A (e.g. AI)" style="width:140px;" />
+        <span style="color:var(--muted);font-size:11px;">vs</span>
+        <input class="watch-input js-pb" placeholder="Option B (e.g. human)" style="width:140px;" />
+        <button class="mini-btn js-run-p">Probe This Moment</button>
+        <span class="js-pres" style="font-family:var(--mono);font-size:11px;color:var(--cyan);"></span>
+      </div>`;
+
+    drawer.querySelectorAll(".js-scope").forEach(b => {
+      b.onclick = () => loadDeepInspect(drawer, momentId, b.dataset.scope, chunkText);
+    });
+    drawer.querySelector(".js-micro").onclick = () => openInMicroscope(d.chunk_text || chunkText);
+    drawer.querySelector(".js-run-p").onclick = async () => {
+      const a = drawer.querySelector(".js-pa").value.trim();
+      const b = drawer.querySelector(".js-pb").value.trim();
+      const out = drawer.querySelector(".js-pres");
+      if (!a || !b) return;
+      out.textContent = "probing...";
+      const r = await fetch("/api/probe-moment", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ moment_id: momentId, scope, opt_a: a, opt_b: b }),
+      });
+      const pd = await r.json();
+      if (pd.error) { out.textContent = pd.error; return; }
+      out.innerHTML = `net <strong style="color:${pd.net>=0?'var(--cyan)':'var(--red)'};">${pd.net>=0?'+':''}${pd.net.toFixed(3)}</strong> (intact ${pd.intact>=0?'+':''}${pd.intact.toFixed(2)}, randQ ${pd.randq>=0?'+':''}${pd.randq.toFixed(2)}) &rarr; <strong>${esc(pd.leans)}</strong>`;
+    };
+  } catch (e) {
+    drawer.innerHTML = `<span style="color:var(--red);">Inspect failed: ${esc(e)}</span>`;
+  }
+}
+
 function makeBeatCard(ev, isIntake) {
   const card = document.createElement("div");
   card.className = "beat-card" + (isIntake ? " intake" : "");
@@ -453,10 +580,10 @@ function makeBeatCard(ev, isIntake) {
     : `BEAT ${ev.beat_idx} · ${ev.tag} | ${ev.n_moments}/${ev.window} moments`;
 
   const mkChips = (arr, cls, prefix="") => (arr && arr.length)
-    ? arr.map(([w, d]) => `<span class="badge ${cls}">${prefix}${esc(w)} (${d>=0?'+':''}${d.toFixed(2)})</span>`).join("")
+    ? arr.map(([w, d]) => `<span class="badge ${cls}" title="Click to stage '${esc(w)}' in Watch bar" onclick="quickWatchConcept('${esc(w).replace(/'/g, "\\'")}')">${prefix}${esc(w)} (${d>=0?'+':''}${d.toFixed(2)})</span>`).join("")
     : `<span style="color:var(--muted);font-size:11px;">(weak / neutral)</span>`;
 
-  let html = `<div class="beat-hdr"><span>${esc(title)}</span><span>0 raw tokens</span></div>`;
+  let html = `<div class="beat-hdr"><span>${esc(title)}</span><div style="display:flex;gap:6px;align-items:center;"><button class="mini-btn js-deep">Deep Probe</button><button class="mini-btn gold js-tokbtn">Tokens &rarr;</button></div></div>`;
   if (!isIntake && ev.new_concepts) {
     html += `<div class="chip-row"><span class="row-lbl">New This Beat</span>${mkChips(ev.new_concepts, "concept")}</div>`;
   }
@@ -467,11 +594,25 @@ function makeBeatCard(ev, isIntake) {
   if (ev.watches && ev.watches.length) {
     html += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:2px;">${ev.watches.map(renderWatchGaugeHtml).join("")}</div>`;
   }
-  html += `<div class="narration"><strong>${esc(ev.stem)}</strong> ${esc(ev.narration)}</div>`;
+  html += `<div class="narration js-narr" title="Click to deep-probe this bottleneck moment"><strong>${esc(ev.stem)}</strong> ${esc(ev.narration)} <span style="font-size:10px;color:var(--muted);margin-left:6px;">[click to probe]</span></div>`;
   if (ev.randq_narration) {
     html += `<div class="narration randq"><strong>[random_Q]</strong> ${esc(ev.stem)} ${esc(ev.randq_narration)}</div>`;
   }
+  html += `<div class="deep-drawer js-drawer"></div>`;
   card.innerHTML = html;
+
+  const drawer = card.querySelector(".js-drawer");
+  const toggleDeep = () => {
+    const opening = !drawer.classList.contains("open");
+    drawer.classList.toggle("open", opening);
+    if (opening && !drawer.dataset.loaded && typeof ev.moment_id === "number" && ev.moment_id >= 0) {
+      drawer.dataset.loaded = "1";
+      loadDeepInspect(drawer, ev.moment_id, "single", ev.chunk_text || "");
+    }
+  };
+  card.querySelector(".js-deep").onclick = toggleDeep;
+  card.querySelector(".js-narr").onclick = toggleDeep;
+  card.querySelector(".js-tokbtn").onclick = () => openInMicroscope(ev.chunk_text || "");
   return card;
 }
 
