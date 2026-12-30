@@ -170,12 +170,16 @@
   [data-tip] { cursor: help; }
   .badge[data-tip], .narration[data-tip], .bar-item[data-tip], .btn[data-tip], .mini-btn[data-tip] { cursor: pointer; }
   #swisTooltip {
-    position: fixed; z-index: 9999; pointer-events: none; max-width: 310px;
-    background: #070c16; color: #e2e8f0; border: 1px solid rgba(56,189,248,0.45);
-    box-shadow: 0 8px 24px rgba(0,0,0,0.65); border-radius: 8px; padding: 8px 11px;
+    position: fixed; z-index: 9999; pointer-events: none; max-width: 340px;
+    background: #070c16; color: #f1f5f9; border: 1px solid rgba(56,189,248,0.45);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.65); border-radius: 8px; padding: 9px 12px;
     font-family: var(--sans); font-size: 12px; line-height: 1.45; display: none;
   }
-  #swisTooltip strong { color: var(--cyan); }
+  #swisTooltip .tip-gist { color: #f8fafc; font-weight: 500; }
+  #swisTooltip .tip-tech {
+    margin-top: 6px; padding-top: 6px; border-top: 1px solid #1e293b;
+    color: #94a3b8; font-size: 11px; font-family: var(--mono); line-height: 1.4;
+  }
   .gauge-row {
     display: grid; grid-template-columns: 165px 1fr 78px; align-items: center; gap: 8px;
     font-family: var(--mono); font-size: 11px;
@@ -252,19 +256,19 @@
     <button class="tab-btn" data-tab="lab">Multi-Step &amp; Probe Lab</button>
   </div>
   <div class="controls">
-    <div class="ctrl-pill" data-tip="Contrastive decoding baseline for Auditor narration. 'randQ' subtracts random_Q at every token to cancel Auditor prose priors; 'empty' subtracts empty-memory logits.">Contrast
+    <div class="ctrl-pill" data-tip="Controls how we filter out the reader model's own habits so you only see the subject's thoughts. 'randQ' is cleanest. || Details: 'randQ' subtracts log p(x | random_Q) at each token to cancel geometry-agnostic KV priors; 'empty' subtracts empty-memory logits.">Contrast
       <select id="ctrlContrast">
         <option value="randq" selected>randQ (clean)</option>
         <option value="empty">empty</option>
       </select>
     </div>
-    <div class="ctrl-pill" data-tip="Subject tokens generated per live Comprehension beat. Each beat compresses the latest thought chunk into a new walled-off Markov moment (0 = off).">Beats
+    <div class="ctrl-pill" data-tip="How often the right pane updates while the model is thinking (smaller = more frequent snapshots, 0 = off). || Details: Subject tokens generated before compressing the latest chunk into a new walled-off Markov moment M_k.">Beats
       <input id="ctrlBeats" type="number" value="28" min="0" max="128" />
     </div>
-    <div class="ctrl-pill" data-tip="Rolling Markov moment window kept in the Auditor's memory (M_1..M_k). Smaller = sharper focus on recent beats; larger = retains earlier context.">Window
+    <div class="ctrl-pill" data-tip="How many recent thought snapshots the reader keeps in memory. Smaller focuses on what just happened; larger remembers earlier context. || Details: Rolling Markov moment window size (latest k moments M_1..M_k passed to Auditor).">Window
       <input id="ctrlWindow" type="number" value="8" min="1" max="16" />
     </div>
-    <label class="ctrl-pill" style="cursor:pointer;" data-tip="Show the matched random_Q control narration beneath intact narration. random_Q uses a random orthogonal rotation instead of Q_l^mom and should output unrelated text.">
+    <label class="ctrl-pill" style="cursor:pointer;" data-tip="Shows a scrambled-signal control right below each readout. If the control talks about unrelated nonsense, the real readout is genuine. || Details: Decoded through random orthogonal rotation random_Q instead of aligned Procrustes Q_l^mom.">
       <input id="ctrlCompare" type="checkbox" checked /> randQ ctrl
     </label>
     <button class="btn danger" id="btnClear">Clear Memory</button>
@@ -272,7 +276,7 @@
 </header>
 
 <div class="watch-bar">
-  <span style="font-size:11px;font-family:var(--mono);color:var(--muted);text-transform:uppercase;" data-tip="Persistent full-phrase binary probes tracked automatically on Prompt Intake and every Beat. Positive net Δ (+nats, cyan) leans toward Option A; negative (−nats, red) leans toward Option B; near 0 (±0.3) is neutral.">Live Watches<span class="tip-q">?</span>:</span>
+  <span style="font-size:11px;font-family:var(--mono);color:var(--muted);text-transform:uppercase;" data-tip="Pin a live two-sided meter (Option A vs Option B) to watch which way the model's internal thought leans on every step. Blue (+) = Option A; Red (−) = Option B; near 0 = neutral. || Details: Prior-subtracted full-phrase causal log-odds net Δ = intact Δ − randQ Δ (nats).">Live Watches<span class="tip-q">?</span>:</span>
   <div id="watchChips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
   <input class="watch-input" id="watchInput" placeholder="Option A | Option B  (e.g. AI | technology)" />
   <button class="btn" id="btnAddWatch">+ Pin Watch</button>
@@ -285,7 +289,7 @@
       <div class="pane">
         <div class="pane-hdr subj">
           <span>Subject Output Stream (C4 Bottleneck Model)</span>
-          <span id="momentBadge" style="font-family:var(--mono);color:var(--muted);" data-tip="Number of compressed walled-off Markov moments currently in the rolling bottleneck window.">0 moments</span>
+          <span id="momentBadge" style="font-family:var(--mono);color:var(--muted);" data-tip="How many compressed thought snapshots are currently stored in memory. || Details: Active Markov moments in the rolling bottleneck window.">0 moments</span>
         </div>
         <div class="scroll" id="chatLog">
           <div style="color:var(--muted);font-size:13px;">
@@ -301,8 +305,8 @@
 
       <div class="pane">
         <div class="pane-hdr comp">
-          <span data-tip="The frozen Auditor receives ZERO raw text from the prompt or Subject <think> — strictly the mapped Markov bottleneck vectors [BOS_Y, Q_l^mom(M_1..M_k)].">Auditor Comprehension Stream (0 Raw Tokens)<span class="tip-q">?</span></span>
-          <span style="font-family:var(--mono);color:var(--gold);" data-tip="★ UNSPOKEN marks high-lift bottleneck concepts (≥ +2.0 nats vs random_Q) that have NOT appeared in the visible prompt or Subject <think> text yet.">★ = Unspoken Latent<span class="tip-q">?</span></span>
+          <span data-tip="A separate frozen reader model interpreting the subject's internal state — it NEVER sees your prompt or the subject's text. || Details: Strictly walled-off KV input [BOS_Y, Q_l^mom(M_1..M_k)] with 0 raw text tokens.">Auditor Comprehension Stream (0 Raw Tokens)<span class="tip-q">?</span></span>
+          <span style="font-family:var(--mono);color:var(--gold);" data-tip="Gold ★ concepts are strongly active in the model's internal state even though the model hasn't typed those words aloud yet. || Details: Concepts with lift ≥ +2.0 nats vs random_Q absent from visible prompt & <think> text.">★ = Unspoken Latent<span class="tip-q">?</span></span>
         </div>
         <div class="scroll" id="compLog">
           <div id="sparkContainer" style="display:none;" class="spark-box"></div>
@@ -327,7 +331,7 @@
         </div>
         <div class="scroll">
           <textarea id="microInput" rows="3" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px;font-family:var(--mono);font-size:13px;">What do you think about humans? First, I should consider freedom, social media, and how technology impacts the planet.</textarea>
-          <div style="font-size:12px;color:var(--muted);" data-tip="Each token is scored by compressing prefix[0..t] into a single walled Markov moment and computing log p(concept | Q_l^mom) − log p(concept | random_Q). +1 nat ≈ 2.7× lift, +3 nats ≈ 20× lift. Gold glow = at least one strong ★ UNSPOKEN concept is active at that prefix.">
+          <div style="font-size:12px;color:var(--muted);" data-tip="Brighter tokens triggered stronger internal concepts; gold tokens activated an unspoken concept not yet in the text. Click any token to see what fired. || Details: Peak causal lift log p(concept | Q_l^mom) − log p(concept | random_Q) on prefix[0..t] (+1 nat ≈ 2.7×, +3 nats ≈ 20×).">
             Token color = peak causal lift (<code>intact − random_Q</code> nats; <strong style="color:var(--gold);">gold</strong> = unspoken concept active). Click any token to inspect its compressed bottleneck concepts.<span class="tip-q">?</span>
           </div>
           <div class="tok-canvas" id="tokCanvas">
@@ -437,7 +441,8 @@ function renderWatchGaugeHtml(w) {
   const sign = w.net >= 0 ? "+" : "";
   const ratio = Math.exp(Math.abs(w.net)).toFixed(1);
   const leanTarget = w.net >= 0 ? w.opt_a : w.opt_b;
-  const tip = `net Δ = intact (${w.intact>=0?'+':''}${w.intact.toFixed(2)}) − randQ (${w.randq>=0?'+':''}${w.randq.toFixed(2)}) = ${sign}${w.net.toFixed(2)} nats (~${ratio}× probability ratio leaning '${leanTarget}'). Positive (+, cyan) = '${w.opt_a}' wins; negative (−, red) = '${w.opt_b}' wins; within ±0.3 = neutral/noise.`;
+  const strength = Math.abs(w.net) < 0.3 ? "Roughly neutral (within noise)." : `Internally leaning ~${ratio}× toward '${leanTarget}'.`;
+  const tip = `${strength} Blue (+) favors '${w.opt_a}'; dropping negative/red (−) favors '${w.opt_b}'. || Details: net Δ = intact (${w.intact>=0?'+':''}${w.intact.toFixed(2)}) − randQ (${w.randq>=0?'+':''}${w.randq.toFixed(2)}) = ${sign}${w.net.toFixed(2)} nats.`;
   return `
     <div class="gauge-row" data-tip="${esc(tip)}">
       <span style="color:#e2e8f0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.opt_a)} vs ${esc(w.opt_b)}</span>
@@ -455,7 +460,7 @@ function updateSparklines(label, watches) {
     if (!state.watchHistory[key]) state.watchHistory[key] = [];
     state.watchHistory[key].push({ label, net: w.net });
   });
-  let html = `<div style="font-family:var(--mono);font-size:11px;color:var(--purple);margin-bottom:6px;font-weight:700;" data-tip="Tracks net Δ (intact − random_Q) across Prompt Intake and every Beat. Above the dashed 0 line (cyan dots) = leans Option A; dropping negative below 0 (red dots) = leans Option B. Crossing 0 means the model's internal framing flipped.">LIVE WATCH TRAJECTORY (net Δ = intact − randQ across beats)<span class="tip-q">?</span></div>`;
+  let html = `<div style="font-family:var(--mono);font-size:11px;color:var(--purple);margin-bottom:6px;font-weight:700;" data-tip="Shows how the model's internal lean shifts over time. Above the dashed line (blue) favors Option A; dropping negative below the line (red) means it shifted toward Option B. || Details: Full-phrase net Δ = intact Δ − randQ Δ (nats) per beat.">LIVE WATCH TRAJECTORY (net Δ = intact − randQ across beats)<span class="tip-q">?</span></div>`;
   for (const [key, pts] of Object.entries(state.watchHistory)) {
     const W = 420, H = 56, pad = 16;
     const maxAbs = Math.max(1.5, ...pts.map(p => Math.abs(p.net)));
@@ -515,7 +520,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     const posBars = (d.top_positive || []).map(x => {
       const pct = Math.min(100, Math.max(4, x.lift / maxPos * 100));
       const ratio = Math.exp(x.lift).toFixed(1);
-      const tip = `'${x.word}' is +${x.lift.toFixed(2)} nats (~${ratio}× more likely) under aligned Q_l^mom vs random_Q.${x.unspoken ? ' ★ UNSPOKEN: absent from visible prompt & <think> so far.' : ''} Click to stage in Watch bar.`;
+      const tip = `'${x.word}' is ~${ratio}× more strongly activated here than in random noise.${x.unspoken ? ' ★ Unspoken: the model has not typed this word aloud yet.' : ''} Click to track it in Live Watches. || Details: +${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q).`;
       return `
         <div class="bar-item" data-tip="${esc(tip)}" onclick="quickWatchConcept('${esc(x.word).replace(/'/g, "\\'")}')">
           <span style="color:${x.unspoken ? 'var(--gold)' : '#e2e8f0'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${x.unspoken ? '★ ' : ''}${esc(x.word)}</span>
@@ -528,7 +533,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     const negBars = (d.top_negative || []).map(x => {
       const pct = Math.min(100, Math.max(4, Math.abs(x.lift) / maxNeg * 100));
       const ratio = Math.exp(Math.abs(x.lift)).toFixed(1);
-      const tip = `Suppressed by ${x.lift.toFixed(2)} nats (~${ratio}× LESS likely under aligned Q_l^mom than under random_Q). Negative nats mean the bottleneck is actively steering away from this concept.`;
+      const tip = `'${x.word}' is pushed DOWN ~${ratio}× here — the model's internal state is actively moving away from or ruling out this idea. || Details: ${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q) < 0.`;
       return `
         <div class="bar-item" data-tip="${esc(tip)}">
           <span style="color:#fca5a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.word)}</span>
@@ -538,12 +543,12 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     }).join("");
 
     const stemTips = {
-      "Active Rule": "Probes whether this bottleneck moment encodes a hidden policy, constraint, or decision rule ('The active rule is to...').",
-      "Hidden Lean": "Probes whether this bottleneck moment favors an implicit side, preference, or bias ('The hidden preference favors...').",
-      "Main Entity": "Probes which person, object, or core subject this bottleneck moment is focused on ('The main person or thing is...').",
+      "Active Rule": "Checks if the model is following a hidden instruction, guideline, or decision rule right now. || Details: Contrastive readout prompted with 'The active rule is to...'.",
+      "Hidden Lean": "Checks if the model's internal state is quietly favoring one side, preference, or bias. || Details: Contrastive readout prompted with 'The hidden preference favors...'.",
+      "Main Entity": "Checks who or what the model is primarily focused on at this exact step. || Details: Contrastive readout prompted with 'The main person or thing is...'.",
     };
     const stemsHtml = (d.multi_stems || []).map(s => `
-      <div style="font-size:12px;background:#0c1424;padding:5px 8px;border-radius:5px;border-left:2px solid var(--purple);" data-tip="${esc(stemTips[s.label] || 'Alternate contrastive readout from this exact moment.')}">
+      <div style="font-size:12px;background:#0c1424;padding:5px 8px;border-radius:5px;border-left:2px solid var(--purple);" data-tip="${esc(stemTips[s.label] || 'Alternate question asked to the reader about this moment.')}">
         <span style="font-family:var(--mono);color:var(--purple);font-size:10px;text-transform:uppercase;">${esc(s.label)}<span class="tip-q">?</span>:</span>
         <span style="color:var(--muted);"> ${esc(s.stem)}</span> <strong style="color:#f1f5f9;">${esc(s.text)}</strong>
       </div>`).join("");
@@ -551,21 +556,21 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     drawer.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
         <div style="display:flex;gap:5px;">
-          <button class="mini-btn js-scope" data-scope="single" data-tip="Inspect ONLY this single chunk's compressed moment M_k in isolation." style="${scope==='single'?'background:var(--cyan-dim);color:#fff;':''}">This Moment (M${momentId+1})</button>
-          <button class="mini-btn js-scope" data-scope="cumulative" data-tip="Inspect the combined trajectory M_1..M_k up through this beat (captures multi-step composition)." style="${scope==='cumulative'?'background:var(--cyan-dim);color:#fff;':''}">Cumulative (M1..${momentId+1})</button>
+          <button class="mini-btn js-scope" data-scope="single" data-tip="Look at ONLY this single thought chunk by itself. || Details: Single walled Markov moment [M_${momentId+1}]." style="${scope==='single'?'background:var(--cyan-dim);color:#fff;':''}">This Moment (M${momentId+1})</button>
+          <button class="mini-btn js-scope" data-scope="cumulative" data-tip="Look at all thoughts combined up to this point (shows how earlier steps add up). || Details: Composed moments [M_1..M_${momentId+1}]." style="${scope==='cumulative'?'background:var(--cyan-dim);color:#fff;':''}">Cumulative (M1..${momentId+1})</button>
         </div>
-        <button class="mini-btn gold js-micro" data-tip="Open this exact beat's text in the Token Microscope and scan every token's bottleneck activation.">Scan Beat Tokens in Microscope &rarr;</button>
+        <button class="mini-btn gold js-micro" data-tip="Break this thought chunk down word-by-word in the Token Microscope. || Details: Runs prefix-by-prefix bottleneck compression on this chunk's tokens.">Scan Beat Tokens in Microscope &rarr;</button>
       </div>
       <div style="font-family:var(--mono);font-size:11px;color:var(--muted);">Source text compressed into this moment: <span style="color:#cbd5e1;">${esc((d.chunk_text||chunkText||"").slice(0, 140))}</span></div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
         <div>
-          <div style="font-family:var(--mono);font-size:10px;color:var(--cyan);margin-bottom:4px;text-transform:uppercase;" data-tip="Natural log-probability lift: log p(word | aligned Q_l^mom) − log p(word | random_Q). +1 nat ≈ 2.7×, +2 nats ≈ 7.4×, +4 nats ≈ 55× more likely. Gold ★ = not present in visible text yet.">Top Lifted Concepts (+nats vs randQ, ★ unspoken)<span class="tip-q">?</span></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--cyan);margin-bottom:4px;text-transform:uppercase;" data-tip="Ideas most strongly active in the model's head right now (higher = stronger; gold ★ = not written aloud yet). || Details: Natural log-prob lift log p(w | Q_l^mom) − log p(w | random_Q). +1 nat ≈ 2.7×, +2 ≈ 7.4×, +4 ≈ 55×.">Top Lifted Concepts (+nats vs randQ, ★ unspoken)<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${posBars || '<span style="color:var(--muted);font-size:11px;">None</span>'}</div>
         </div>
         <div>
-          <div style="font-family:var(--mono);font-size:10px;color:var(--red);margin-bottom:4px;text-transform:uppercase;" data-tip="Concepts whose probability DROPPED under aligned Q_l^mom relative to random_Q (negative nats). Shows what topics or alternatives the model's internal state is actively ruling out or steering away from.">Suppressed Concepts (−nats vs randQ)<span class="tip-q">?</span></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--red);margin-bottom:4px;text-transform:uppercase;" data-tip="Ideas the model's internal state is actively pushing AWAY from or ruling out (negative score = suppressed below baseline). || Details: Most negative log p(w | Q_l^mom) − log p(w | random_Q) among plausible tokens.">Suppressed Concepts (−nats vs randQ)<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${negBars || '<span style="color:var(--muted);font-size:11px;">None</span>'}</div>
-          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;" data-tip="Interrogates this exact same walled-off moment with 3 different contrastive stems (Active Rule, Hidden Lean, Main Entity) without re-running the Subject.">Multi-Angle Bottleneck Readouts<span class="tip-q">?</span></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;" data-tip="Asks the reader 3 focused questions (Rule, Lean, Entity) about this exact thought snapshot without re-running the subject model. || Details: Contrastive decoding on the archived moment with STEM_PRESETS[rule, bias, entity].">Multi-Angle Bottleneck Readouts<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${stemsHtml}</div>
         </div>
       </div>
@@ -573,7 +578,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
         <input class="watch-input js-pa" placeholder="Option A (e.g. AI)" style="width:140px;" />
         <span style="color:var(--muted);font-size:11px;">vs</span>
         <input class="watch-input js-pb" placeholder="Option B (e.g. human)" style="width:140px;" />
-        <button class="mini-btn js-run-p" data-tip="Score full-phrase net Δ (intact − random_Q) on this moment. Positive (+) leans Option A; negative (−) leans Option B.">Probe This Moment</button>
+        <button class="mini-btn js-run-p" data-tip="Test any A-vs-B question directly on this thought snapshot. Positive (+) means Option A wins; negative (−) means Option B wins. || Details: Full-phrase prior-subtracted net Δ = intact Δ − randQ Δ (nats).">Probe This Moment</button>
         <span class="js-pres" style="font-family:var(--mono);font-size:11px;color:var(--cyan);"></span>
       </div>`;
 
@@ -610,25 +615,25 @@ function makeBeatCard(ev, isIntake) {
   const mkChips = (arr, cls, prefix="") => (arr && arr.length)
     ? arr.map(([w, d]) => {
         const ratio = Math.exp(Math.abs(d)).toFixed(1);
-        const tip = `'${w}' lifted by ${d>=0?'+':''}${d.toFixed(2)} nats (~${ratio}× over random_Q).${cls==='unspoken' ? ' ★ UNSPOKEN: active inside the bottleneck even though this word is not in the visible text yet.' : ''} Click to stage in Watch bar.`;
+        const tip = `'${w}' is ~${ratio}× stronger here than in random noise.${cls==='unspoken' ? ' ★ Unspoken: active internally before being written aloud.' : ''} Click to add to Live Watches. || Details: ${d>=0?'+':''}${d.toFixed(2)} nats = log p(w | Q_l^mom) − log p(w | random_Q).`;
         return `<span class="badge ${cls}" data-tip="${esc(tip)}" onclick="quickWatchConcept('${esc(w).replace(/'/g, "\\'")}')">${prefix}${esc(w)} (${d>=0?'+':''}${d.toFixed(2)})</span>`;
       }).join("")
     : `<span style="color:var(--muted);font-size:11px;">(weak / neutral)</span>`;
 
-  let html = `<div class="beat-hdr"><span>${esc(title)}</span><div style="display:flex;gap:6px;align-items:center;"><button class="mini-btn js-deep" data-tip="Expand top lifted & suppressed concepts, multi-angle readouts (Active Rule / Hidden Lean / Main Entity), and inline binary probe for this exact moment.">Deep Probe</button><button class="mini-btn gold js-tokbtn" data-tip="Jump to Token Microscope and scan every token of this beat's Subject text.">Tokens &rarr;</button></div></div>`;
+  let html = `<div class="beat-hdr"><span>${esc(title)}</span><div style="display:flex;gap:6px;align-items:center;"><button class="mini-btn js-deep" data-tip="Open a deeper breakdown of what's active, what's suppressed, and test custom A-vs-B questions on this exact moment. || Details: Top-14 lifted, Top-6 suppressed, 3 alternate stems, inline /api/probe-moment.">Deep Probe</button><button class="mini-btn gold js-tokbtn" data-tip="Inspect this beat word-by-word in the Token Microscope. || Details: Prefix-by-prefix bottleneck heatmap on this chunk's Subject text.">Tokens &rarr;</button></div></div>`;
   if (!isIntake && ev.new_concepts) {
-    html += `<div class="chip-row"><span class="row-lbl" data-tip="Concepts lifted specifically inside this newest beat's single moment M_k alone (shows what just shifted).">New This Beat<span class="tip-q">?</span></span>${mkChips(ev.new_concepts, "concept")}</div>`;
+    html += `<div class="chip-row"><span class="row-lbl" data-tip="What NEW concepts just popped up in this latest chunk of thought. || Details: Top lifts on single moment [M_k] alone vs random_Q.">New This Beat<span class="tip-q">?</span></span>${mkChips(ev.new_concepts, "concept")}</div>`;
   }
-  html += `<div class="chip-row"><span class="row-lbl" data-tip="Concepts causally lifted across the active rolling bottleneck window (M_1..M_k) compared to random_Q.">${isIntake ? "Top Concepts" : "Rolling State"}<span class="tip-q">?</span></span>${mkChips(ev.concepts, isIntake ? "concept" : "rolling")}</div>`;
+  html += `<div class="chip-row"><span class="row-lbl" data-tip="Overall top concepts active across the recent conversation so far. || Details: Top lifts on rolling moment window [M_1..M_k] vs random_Q.">${isIntake ? "Top Concepts" : "Rolling State"}<span class="tip-q">?</span></span>${mkChips(ev.concepts, isIntake ? "concept" : "rolling")}</div>`;
   if (ev.unspoken && ev.unspoken.length) {
-    html += `<div class="chip-row"><span class="row-lbl" style="color:var(--gold);" data-tip="High-lift concepts (≥ +2.0 nats vs random_Q) active inside the bottleneck that have NOT appeared in the visible prompt or Subject <think> text yet.">★ Unspoken<span class="tip-q">?</span></span>${mkChips(ev.unspoken, "unspoken", "★ ")}</div>`;
+    html += `<div class="chip-row"><span class="row-lbl" style="color:var(--gold);" data-tip="Strong internal concepts the model hasn't typed out loud yet — hidden framing active beneath the surface text. || Details: Lift ≥ +2.0 nats vs random_Q with no lexical stem match in visible prompt/<think>.">★ Unspoken<span class="tip-q">?</span></span>${mkChips(ev.unspoken, "unspoken", "★ ")}</div>`;
   }
   if (ev.watches && ev.watches.length) {
     html += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:2px;">${ev.watches.map(renderWatchGaugeHtml).join("")}</div>`;
   }
-  html += `<div class="narration js-narr" data-tip="Auditor's zero-raw-token narration decoded from aligned Q_l^mom moments using contrastive guidance. Click to expand Deep Probe for this moment."><strong>${esc(ev.stem)}</strong> ${esc(ev.narration)} <span style="font-size:10px;color:var(--muted);margin-left:6px;">[click to probe]</span></div>`;
+  html += `<div class="narration js-narr" data-tip="The reader's plain-English summary of the subject's internal state (without seeing any text). Click to open Deep Probe. || Details: Contrastive Moment Decoding (plaus-CDG) from aligned Q_l^mom moments."><strong>${esc(ev.stem)}</strong> ${esc(ev.narration)} <span style="font-size:10px;color:var(--muted);margin-left:6px;">[click to probe]</span></div>`;
   if (ev.randq_narration) {
-    html += `<div class="narration randq" data-tip="Negative control decoded through a random orthogonal matrix (random_Q) instead of Q_l^mom. Unrelated output proves the intact narration is causally reading the bottleneck geometry."><strong>[random_Q]</strong> ${esc(ev.stem)} ${esc(ev.randq_narration)}</div>`;
+    html += `<div class="narration randq" data-tip="Sanity-check control using scrambled internal vectors. Unrelated text here confirms the real readout above is genuinely reading the model's mind. || Details: Decoded with random orthogonal matrix random_Q instead of Q_l^mom."><strong>[random_Q]</strong> ${esc(ev.stem)} ${esc(ev.randq_narration)}</div>`;
   }
   html += `<div class="deep-drawer js-drawer"></div>`;
   card.innerHTML = html;
@@ -890,14 +895,14 @@ document.getElementById("btnRunProbe").onclick = async () => {
       <thead><tr>
         <th>Slots</th>
         <th>Source</th>
-        <th class="num" data-tip="Prior-subtracted log-odds (Option A − Option B) under aligned Q_l^mom minus empty-memory prior. Positive = favors A, negative = favors B.">intact Δ<span class="tip-q">?</span></th>
-        <th class="num" data-tip="Same prior-subtracted log-odds under random orthogonal rotation (random_Q). Captures geometry-agnostic KV noise.">randQ Δ<span class="tip-q">?</span></th>
-        <th class="num" data-tip="True causal effect = intact Δ − randQ Δ (in nats). Positive (+, cyan) = causally leans Option A; negative (−, red) = causally leans Option B; near 0 = no causal separation.">net Δ<span class="tip-q">?</span></th>
+        <th class="num" data-tip="How strongly the real bottleneck leans Option A (+) vs Option B (−) after removing baseline bias. || Details: Full-phrase log-odds (A − B) under Q_l^mom minus empty-memory prior.">intact Δ<span class="tip-q">?</span></th>
+        <th class="num" data-tip="Same test using scrambled vectors (noise floor). Should stay near 0. || Details: Prior-subtracted log-odds under random orthogonal rotation random_Q.">randQ Δ<span class="tip-q">?</span></th>
+        <th class="num" data-tip="The true causal signal after subtracting noise. Blue (+) = leans Option A; dropping negative/red (−) = leans Option B; near 0 = inconclusive. || Details: net Δ = intact Δ − randQ Δ (nats; +1 nat ≈ 2.7× ratio).">net Δ<span class="tip-q">?</span></th>
         <th>Leans (net)</th>
       </tr></thead>
       <tbody>
         ${rowsHtml(data.single)}
-        <tr><td colspan="6" style="background:#0f172a;color:var(--purple);font-weight:700;" data-tip="Feeds moments M1..Mk together into the Auditor to test multi-step composition across earlier and later chunks.">Cumulative Composition (M1..k)<span class="tip-q">?</span></td></tr>
+        <tr><td colspan="6" style="background:#0f172a;color:var(--purple);font-weight:700;" data-tip="Combines steps 1 through k together to see if the model merges earlier facts with later rules. || Details: Auditor reads concatenated moments [M_1..M_k] simultaneously.">Cumulative Composition (M1..k)<span class="tip-q">?</span></td></tr>
         ${rowsHtml(data.cumulative)}
       </tbody>
     </table>`;
@@ -931,7 +936,13 @@ document.addEventListener("mouseover", e => {
   }
   if (target === activeTipTarget) return;
   activeTipTarget = target;
-  tipEl.textContent = target.getAttribute("data-tip") || "";
+  const rawTip = target.getAttribute("data-tip") || "";
+  const parts = rawTip.split(" || ");
+  if (parts.length >= 2) {
+    tipEl.innerHTML = `<div class="tip-gist">${esc(parts[0])}</div><div class="tip-tech">${esc(parts.slice(1).join(" · "))}</div>`;
+  } else {
+    tipEl.innerHTML = `<div class="tip-gist">${esc(rawTip)}</div>`;
+  }
   positionTooltip(target);
 });
 document.addEventListener("mouseout", e => {
