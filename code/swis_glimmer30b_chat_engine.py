@@ -118,6 +118,68 @@ def _signal_bar(val: float, max_val: float = 7.0, width: int = 6) -> str:
     return "█" * n + "░" * (width - n)
 
 
+def _format_glimmer_channels(raw_special: str) -> str:
+    """
+    Convert Muse Glimmer 1.5 channel markup into clean `<think>...</think>` + final answer text.
+    Glimmer emits after `<|start|>assistant`:
+      ` to=self<|message|>...reasoning...<|eom|><|start|>assistant to=user<|message|>...answer...<|eot|>`
+    While a channel header (` to=self`, `<|start|>assistant to=user`, etc.) is still mid-token before
+    `<|message|>`, hold it back so raw control strings never leak into the UI.
+    """
+    if not raw_special:
+        return ""
+    # Strip trailing stop tokens
+    for st in ("<|eot|>", "<|end_of_text|>"):
+        raw_special = raw_special.replace(st, "")
+
+    out: List[str] = []
+    in_think = False
+    i = 0
+    n = len(raw_special)
+
+    # Leading header right after `<|start|>assistant` (e.g. ` to=self<|message|>` or ` to=user<|message|>`)
+    if raw_special.lstrip().startswith("to="):
+        m_idx = raw_special.find("<|message|>")
+        if m_idx < 0:
+            return ""  # Wait for <|message|> before emitting header
+        hdr = raw_special[:m_idx].strip()
+        if "to=self" in hdr:
+            out.append("<think>\n")
+            in_think = True
+        i = m_idx + len("<|message|>")
+
+    while i < n:
+        if raw_special.startswith("<|eom|>", i):
+            if in_think:
+                out.append("\n</think>\n\n")
+                in_think = False
+            i += len("<|eom|>")
+            continue
+        if raw_special.startswith("<|start|>", i):
+            m_idx = raw_special.find("<|message|>", i)
+            if m_idx < 0:
+                break  # Header still streaming; wait for <|message|>
+            hdr = raw_special[i + len("<|start|>") : m_idx].strip()
+            if "to=self" in hdr and not in_think:
+                out.append("<think>\n")
+                in_think = True
+            elif in_think and "to=self" not in hdr:
+                out.append("\n</think>\n\n")
+                in_think = False
+            i = m_idx + len("<|message|>")
+            continue
+        if raw_special.startswith("<|message|>", i):
+            i += len("<|message|>")
+            continue
+        # Stop before a partial `<|` tag at the very end of the stream so we never flash `<|eo`
+        if raw_special[i] == "<" and (n - i) < 12 and "<|"[: max(1, min(2, n - i))] == raw_special[i : i + min(2, n - i)]:
+            break
+        out.append(raw_special[i])
+        i += 1
+
+    return "".join(out)
+
+
 def _ansi(code: str, text: str, use_color: bool = True) -> str:
     return f"\033[{code}m{text}\033[0m" if use_color else text
 
@@ -497,10 +559,17 @@ class DualStreamEngineGlimmer30B:
                 )
                 if cfg_t.get("chat_template"):
                     tk.chat_template = cfg_t["chat_template"]
+                elif (p / "chat_template.jinja").exists():
+                    tk.chat_template = (p / "chat_template.jinja").read_text(encoding="utf-8")
                 return tk
 
         self.tok_x = _load_tok_safe(s_repo)
+        if not getattr(self.tok_x, "chat_template", None):
+            j_path = Path(s_repo) / "chat_template.jinja"
+            if j_path.exists():
+                self.tok_x.chat_template = j_path.read_text(encoding="utf-8")
         self.tok_y = _load_tok_safe(a_repo)
+        self.reasoning_effort = "medium"
 
         if self.load_in_4bit:
             print(f"[init] Loading Muse Glimmer 1.5 30B (4-bit NF4 merged C4) from {s_repo}...", flush=True)
@@ -821,19 +890,32 @@ class DualStreamEngineGlimmer30B:
         prompt_suffix: str = "",
         *,
         mode: str = "open",
-        max_new_tokens: int = 256,
-        rep_penalty: float = 1.08,
+        max_new_tokens: int = 512,
+        rep_penalty: float = 1.05,
+        temperature: float = 0.6,
+        top_p: float = 0.95,
         beat_tokens: int = 36,
         on_token=None,
         on_beat=None,
     ) -> str:
         """
         Glimmer 30B Subject autoregressive generation with KV caching:
-          - mode='open'   : full raw context (uses chat template if available, else raw_history_text)
+          - mode='open'   : full raw context (uses Glimmer chat_template.jinja + translates `to=self` / `to=user`
+                            channels into clean `<think>...</think>` + final answer blocks!)
           - mode='walled' : strictly from walled-off Markov moments [BOS, M_1..M_k] + prompt_suffix
         """
-        eos_id = self.tok_x.eos_token_id
+        stop_ids = set()
+        if self.tok_x.eos_token_id is not None:
+            stop_ids.add(int(self.tok_x.eos_token_id))
+        for tok_s in ("<|eot|>", "<|end_of_text|>", "<|im_end|>"):
+            try:
+                tid = self.tok_x.convert_tokens_to_ids(tok_s)
+                if tid is not None and tid != getattr(self.tok_x, "unk_token_id", -1) and int(tid) >= 0:
+                    stop_ids.add(int(tid))
+            except Exception:
+                pass
         _, lm_head, cfg_x = extract_glimmer_text_parts(self.subj)
+        use_glimmer_channels = False
 
         if mode == "walled":
             p_ids = self.tok_x.encode(prompt_suffix or "\nAnswer:", add_special_tokens=False)
@@ -848,8 +930,15 @@ class DualStreamEngineGlimmer30B:
             pos += len(p_ids)
         else:
             if hasattr(self.tok_x, "apply_chat_template") and getattr(self.tok_x, "chat_template", None) and self.messages:
-                prompt_str = self.tok_x.apply_chat_template(self.messages, tokenize=False, add_generation_prompt=True)
+                effort = getattr(self, "reasoning_effort", "medium")
+                try:
+                    prompt_str = self.tok_x.apply_chat_template(
+                        self.messages, tokenize=False, add_generation_prompt=True, reasoning_effort=effort,
+                    )
+                except TypeError:
+                    prompt_str = self.tok_x.apply_chat_template(self.messages, tokenize=False, add_generation_prompt=True)
                 p_ids = self.tok_x.encode(prompt_str, add_special_tokens=False)
+                use_glimmer_channels = "<|start|>assistant" in prompt_str
             else:
                 full_prompt = self.raw_history_text + prompt_suffix
                 p_ids = [self.bos_x] + self.tok_x.encode(full_prompt, add_special_tokens=False)
@@ -863,30 +952,53 @@ class DualStreamEngineGlimmer30B:
         emitted_prev = ""
         beat_start_char = 0
         beat_tok_count = 0
+        closed_think_fired = False
+
+        def _decode_clean(ids: List[int]) -> str:
+            if use_glimmer_channels:
+                return _format_glimmer_channels(self.tok_x.decode(ids, skip_special_tokens=False))
+            return self.tok_x.decode(ids, skip_special_tokens=True)
 
         for step in range(max_new_tokens):
             if rep_penalty > 1.0 and gen_ids:
                 for pid in set(gen_ids):
                     lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
-            nxt = int(lg.argmax().item())
-            if nxt == eos_id:
+            if temperature <= 1e-4:
+                nxt = int(lg.argmax().item())
+            else:
+                scaled = lg / float(temperature)
+                probs = F.softmax(scaled, dim=-1)
+                if 0.0 < top_p < 1.0:
+                    sp, si = torch.sort(probs, descending=True)
+                    keep = (torch.cumsum(sp, dim=-1) - sp) <= top_p
+                    sp = sp * keep.to(sp.dtype)
+                    sp = sp / sp.sum().clamp_min(1e-12)
+                    nxt = int(si[int(torch.multinomial(sp, 1).item())].item())
+                else:
+                    nxt = int(torch.multinomial(probs, 1).item())
+            if nxt in stop_ids:
                 break
             gen_ids.append(nxt)
             beat_tok_count += 1
-            full_dec = self.tok_x.decode(gen_ids, skip_special_tokens=True)
-            if on_token is not None:
+            full_dec = _decode_clean(gen_ids)
+            if on_token is not None and len(full_dec) > len(emitted_prev):
                 delta = full_dec[len(emitted_prev):]
                 if delta:
                     on_token(delta)
                     emitted_prev = full_dec
             if on_beat is not None and beat_tokens > 0:
                 chunk_txt = full_dec[beat_start_char:]
+                clean_c = chunk_txt.replace("<think>", "").replace("</think>", "").strip()
+                in_think = ("<think>" in full_dec and "</think>" not in full_dec)
+                just_closed_think = ("</think>" in chunk_txt and not closed_think_fired)
                 at_sent = chunk_txt.rstrip().endswith((".", "!", "?", "\n"))
-                if (beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2:
-                    if chunk_txt.strip():
-                        on_beat(chunk_txt.strip(), "walled" if mode == "walled" else "continuing")
-                        beat_start_char = len(full_dec)
-                        beat_tok_count = 0
+                if len(clean_c) >= 12 and (just_closed_think or (beat_tok_count >= beat_tokens and at_sent) or beat_tok_count >= beat_tokens * 2):
+                    tag = "end-of-think" if just_closed_think else ("thinking" if in_think else ("walled" if mode == "walled" else "answering"))
+                    if just_closed_think:
+                        closed_think_fired = True
+                    on_beat(clean_c, tag)
+                    beat_start_char = len(full_dec)
+                    beat_tok_count = 0
             if step >= 12 and "\n\n" in full_dec and mode != "open":
                 break
             hn_1, k_1, v_1, _ = glimmer_native_block_forward(
@@ -897,12 +1009,20 @@ class DualStreamEngineGlimmer30B:
             pos += 1
             lg = glimmer_lm_head_logits(lm_head, hn_1[:, -1, :], cfg_x, cast_fp32=True)[0]
 
-        reply = self.tok_x.decode(gen_ids, skip_special_tokens=True).strip()
+        reply = _decode_clean(gen_ids).strip()
         if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
-            tail = reply[beat_start_char:].strip()
-            if tail:
+            tail = reply[beat_start_char:].replace("<think>", "").replace("</think>", "").strip()
+            if len(tail) >= 12:
                 on_beat(tail, "final")
-        self.messages.append({"role": "assistant", "content": reply})
+        if "</think>" in reply:
+            th_part, ans_part = reply.split("</think>", 1)
+            self.messages.append({
+                "role": "assistant",
+                "reasoning_content": th_part.replace("<think>", "").strip(),
+                "content": ans_part.strip(),
+            })
+        else:
+            self.messages.append({"role": "assistant", "content": reply.replace("<think>", "").strip()})
         self.last_reply = reply
         return reply
 
@@ -994,12 +1114,17 @@ def _run_chat_engine_selftest() -> Dict[str, Any]:
     q4_err = float((actual.float() - expected.float()).abs().max().item())
     assert q4_err == 0.0, f"fractional_q4 unpacker mismatch: {q4_err}"
 
+    # Verify Glimmer channel parser translates to=self / to=user cleanly into <think>...</think>
+    ch_parsed = _format_glimmer_channels(" to=self<|message|>Plan answer.<|eom|><|start|>assistant to=user<|message|>Hello human.<|eot|>")
+    assert ch_parsed == "<think>\nPlan answer.\n</think>\n\nHello human.", f"channel parse failed: {ch_parsed!r}"
+    assert _format_glimmer_channels(" to=sel") == "", "partial header leaked"
+
     return {
         "status": "PASS",
         "methods_verified": [
             "ingest_segment", "ingest_thought_chunk", "top_concepts", "token_level_trace",
             "stream_comprehension", "stream_subject_output(open+walled)", "probe_binary",
-            "fractional_q4_dequant",
+            "fractional_q4_dequant", "glimmer_channel_parser",
         ],
         "fractional_q4_max_err": q4_err,
         "n_concepts": len(concepts),

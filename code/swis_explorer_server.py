@@ -310,12 +310,12 @@ def make_handler(app: SWISAppState):
 
                         sub_kwargs: Dict[str, Any] = {
                             "mode": "open",
-                            "max_new_tokens": 280 if isinstance(app.engine, DualStreamEngineInstruct) else 120,
+                            "max_new_tokens": 512 if app.preset == "glimmer30b" else (280 if isinstance(app.engine, DualStreamEngineInstruct) else 120),
                             "beat_tokens": beat_tokens,
                             "on_token": on_tok,
                             "on_beat": on_beat if beat_tokens > 0 else None,
                         }
-                        if isinstance(app.engine, DualStreamEngineInstruct):
+                        if isinstance(app.engine, DualStreamEngineInstruct) or app.preset == "glimmer30b":
                             sub_kwargs["temperature"] = 0.6
                         reply = app.engine.stream_subject_output(suffix, **sub_kwargs)
                         send_ev({"type": "done", "reply": reply})
