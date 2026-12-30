@@ -68,15 +68,33 @@ class SWISAppState:
         })
         return mid
 
-    @torch.no_grad()
-    def deep_inspect_moments(
-        self, moms: List[Any], visible_text: str, *, contrast: str = "randq", top_pos: int = 14, top_neg: int = 6
-    ) -> Dict[str, Any]:
-        """Fast deep probe on a specific moment slice: top+ & top- concepts vs random_Q + multi-stem readouts."""
-        eng = self.engine
-        tok_y = eng.tok_y
-        st_ids = torch.tensor([tok_y.encode(STEM_PRESETS["concept"], add_special_tokens=False)], device=eng.device, dtype=torch.long)
+    def _band_bounds(self, layer_band: str) -> tuple[int, int, str]:
+        L = int(self.engine.aud.num_layers)
+        t1 = max(1, L // 3)
+        t2 = max(t1 + 1, (2 * L) // 3)
+        b = (layer_band or "all").lower()
+        if b == "early":
+            lo, hi = 0, t1
+        elif b == "mid":
+            lo, hi = t1, t2
+        elif b == "no_upper":
+            lo, hi = 0, t2
+        elif b == "upper":
+            lo, hi = t2, L
+        else:
+            b, lo, hi = "all", 0, L
+        cal = getattr(self.engine, "cal", None)
+        lmap = cal.get("layer_map") if isinstance(cal, dict) else None
+        if lmap and len(lmap) >= hi:
+            desc = f"Aud L{lo}–L{hi-1} ← Subj L{lmap[lo]}–L{lmap[hi-1]}"
+        else:
+            desc = f"Aud L{lo}–L{hi-1} of {L}"
+        return lo, hi, desc
 
+    @torch.no_grad()
+    def _build_band_kv(self, moms: List[Any], layer_band: str = "all"):
+        """Return (sk_band, sv_band, sk_rq, sv_rq, Me, band_desc) where out-of-band layers use random_Q."""
+        eng = self.engine
         if hasattr(eng, "_map_moments_kv"):
             kv_m = eng._map_moments_kv(moms, use_rand_q=False)
             kv_rq = eng._map_moments_kv(moms, use_rand_q=True)
@@ -86,12 +104,129 @@ class SWISAppState:
         else:
             kv_m = eng._build_aud_kv_from(moms, use_rand_q=False)
             kv_rq = eng._build_aud_kv_from(moms, use_rand_q=True)
-
+        lo, hi, desc = self._band_bounds(layer_band)
         Me = int(kv_m[0][0].shape[2])
-        sk_m = [torch.cat([eng.kby[l], kv_m[0][l]], dim=2) for l in range(eng.aud.num_layers)]
-        sv_m = [torch.cat([eng.vby[l], kv_m[1][l]], dim=2) for l in range(eng.aud.num_layers)]
+        sk_band = [
+            torch.cat([eng.kby[l], kv_m[0][l] if (lo <= l < hi) else kv_rq[0][l]], dim=2)
+            for l in range(eng.aud.num_layers)
+        ]
+        sv_band = [
+            torch.cat([eng.vby[l], kv_m[1][l] if (lo <= l < hi) else kv_rq[1][l]], dim=2)
+            for l in range(eng.aud.num_layers)
+        ]
         sk_rq = [torch.cat([eng.kby[l], kv_rq[0][l]], dim=2) for l in range(eng.aud.num_layers)]
         sv_rq = [torch.cat([eng.vby[l], kv_rq[1][l]], dim=2) for l in range(eng.aud.num_layers)]
+        return sk_band, sv_band, sk_rq, sv_rq, Me, desc
+
+    @torch.no_grad()
+    def _decode_from_kv(
+        self, stem: str, sk_m, sv_m, sk_c, sv_c, Me: int, pos_c: int, *,
+        gamma: float = 0.8, min_new_tokens: int = 10, max_new_tokens: int = 32,
+        plaus_alpha: float = 0.08, rep_penalty: float = 1.15,
+    ) -> str:
+        eng = self.engine
+        p_ids = eng.tok_y.encode(stem, add_special_tokens=False)
+        gen_ids = list(p_ids)
+        eos_id = eng.tok_y.eos_token_id
+        log_alpha = math.log(max(plaus_alpha, 1e-4))
+        ban_t = torch.tensor(eng.early_ban_y, device=eng.device, dtype=torch.long) if eng.early_ban_y else None
+        for step in range(max_new_tokens):
+            cur = torch.tensor([gen_ids], device=eng.device, dtype=torch.long)
+            lg_m, _, _ = eng.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
+            lg_0, _, _ = eng.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
+            lm_raw = lg_m[0, -1].float().clone()
+            l0_raw = lg_0[0, -1].float().clone()
+            if rep_penalty > 1.0 and len(gen_ids) > len(p_ids):
+                for pid in set(gen_ids[len(p_ids):]):
+                    lm_raw[pid] = lm_raw[pid] / rep_penalty if lm_raw[pid] > 0 else lm_raw[pid] * rep_penalty
+            if step < min_new_tokens and ban_t is not None:
+                lm_raw[ban_t] = -1e9
+                l0_raw[ban_t] = -1e9
+            lp_m = F.log_softmax(lm_raw, dim=-1)
+            lp_0 = F.log_softmax(l0_raw, dim=-1)
+            thresh = float(lp_m.max().item()) + log_alpha
+            cdg = (lp_m - gamma * lp_0).masked_fill(lp_m < thresh, -1e9)
+            if step < min_new_tokens and ban_t is not None:
+                cdg[ban_t] = -1e9
+            nxt = int(cdg.argmax().item())
+            if step >= min_new_tokens and nxt == eos_id:
+                break
+            gen_ids.append(nxt)
+            full_dec = eng.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True)
+            if step >= min_new_tokens:
+                if "\n\n" in full_dec or "\n" in full_dec.lstrip():
+                    break
+                if full_dec.rstrip().endswith((".", "!", "?")):
+                    break
+        return eng.tok_y.decode(gen_ids[len(p_ids):], skip_special_tokens=True).strip()
+
+    @torch.no_grad()
+    def probe_with_band(self, opt_a: str, opt_b: str, question: str, moms: List[Any], layer_band: str = "all") -> Dict[str, float]:
+        eng = self.engine
+        if layer_band == "all":
+            return eng.probe_binary(opt_a, opt_b, question, mom_list=moms)
+        a_ids = eng.tok_y.encode(" " + opt_a.strip(), add_special_tokens=False)
+        b_ids = eng.tok_y.encode(" " + opt_b.strip(), add_special_tokens=False)
+        q_ids = eng.tok_y.encode(question.rstrip() + "\nAnswer:", add_special_tokens=False)
+        sk_b, sv_b, sk_rq, sv_rq, Me, _ = self._build_band_kv(moms, layer_band)
+
+        def _mean_lp(opt_ids: List[int], sk, sv, pos_start: int) -> float:
+            seq = torch.tensor([q_ids + opt_ids], device=eng.device, dtype=torch.long)
+            lg, _, _ = eng.aud.forward_with_kv(seq, sk, sv, new_pos_start=pos_start)
+            qlen = len(q_ids)
+            logp = F.log_softmax(lg[0, qlen - 1 : qlen - 1 + len(opt_ids), :].float(), dim=-1)
+            tgt = torch.tensor(opt_ids, device=eng.device, dtype=torch.long)
+            return float(logp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).mean().item())
+
+        m0 = _mean_lp(a_ids, eng.kby, eng.vby, 1) - _mean_lp(b_ids, eng.kby, eng.vby, 1)
+        mi = _mean_lp(a_ids, sk_b, sv_b, 1 + Me) - _mean_lp(b_ids, sk_b, sv_b, 1 + Me)
+        mr = _mean_lp(a_ids, sk_rq, sv_rq, 1 + Me) - _mean_lp(b_ids, sk_rq, sv_rq, 1 + Me)
+        return {
+            "opt_a": opt_a.strip(), "opt_b": opt_b.strip(),
+            "prior_margin": m0, "intact_raw": mi,
+            "intact_prior_subtracted": mi - m0,
+            "randomQ_prior_subtracted": mr - m0,
+        }
+
+    @torch.no_grad()
+    def top_concepts_band(self, moms: List[Any], layer_band: str = "all", *, top_k: int = 12) -> List[tuple[str, float]]:
+        eng = self.engine
+        if layer_band == "all":
+            return eng.top_concepts(top_k=top_k, mom_list=moms)
+        st_ids = torch.tensor([eng.tok_y.encode(STEM_PRESETS["concept"], add_special_tokens=False)], device=eng.device, dtype=torch.long)
+        sk_b, sv_b, sk_rq, sv_rq, Me, _ = self._build_band_kv(moms, layer_band)
+        lg_m, _, _ = eng.aud.forward_with_kv(st_ids, sk_b, sv_b, new_pos_start=1 + Me)
+        lg_rq, _, _ = eng.aud.forward_with_kv(st_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
+        lp_m = F.log_softmax(lg_m[0, -1].float(), dim=-1)
+        lp_rq = F.log_softmax(lg_rq[0, -1].float(), dim=-1)
+        thresh = float(lp_m.max().item()) + math.log(0.03)
+        diff = (lp_m - lp_rq).masked_fill(lp_m < thresh, -1e9)
+        vals, idxs = torch.topk(diff, k=min(80, int(diff.numel())))
+        out, seen = [], set()
+        for val, tid in zip(vals.tolist(), idxs.tolist()):
+            if val <= 0.01:
+                break
+            clean = eng.tok_y.decode([tid], skip_special_tokens=True).strip()
+            if len(clean) < 2 or not any(ch.isalnum() for ch in clean):
+                continue
+            low = clean.lower()
+            if low in _STOP_CONCEPTS or low in seen:
+                continue
+            seen.add(low)
+            out.append((clean, float(val)))
+            if len(out) >= top_k:
+                break
+        return out
+
+    @torch.no_grad()
+    def deep_inspect_moments(
+        self, moms: List[Any], visible_text: str, *, contrast: str = "randq", layer_band: str = "all", top_pos: int = 14, top_neg: int = 6
+    ) -> Dict[str, Any]:
+        """Fast deep probe on a specific moment slice & layer-depth band: top+/top- concepts vs random_Q + multi-stem readouts."""
+        eng = self.engine
+        tok_y = eng.tok_y
+        st_ids = torch.tensor([tok_y.encode(STEM_PRESETS["concept"], add_special_tokens=False)], device=eng.device, dtype=torch.long)
+        sk_m, sv_m, sk_rq, sv_rq, Me, band_desc = self._build_band_kv(moms, layer_band)
 
         lg_m, _, _ = eng.aud.forward_with_kv(st_ids, sk_m, sv_m, new_pos_start=1 + Me)
         lg_rq, _, _ = eng.aud.forward_with_kv(st_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
@@ -133,14 +268,12 @@ class SWISAppState:
         top_positive = _collect(diff, lp_m < thresh_m, top_pos, True)
         top_negative = _collect(diff, lp_rq < thresh_rq, top_neg, False)
 
-        # Multi-angle crisp readouts from this exact moment
+        # Multi-angle crisp readouts strictly from this layer band & moment
+        sk_c, sv_c, pos_c = (sk_rq, sv_rq, 1 + Me) if contrast == "randq" else (eng.kby, eng.vby, 1)
         multi_stems = []
         for skey, label in (("rule", "Active Rule"), ("bias", "Hidden Lean"), ("entity", "Main Entity")):
             st_txt = STEM_PRESETS[skey]
-            txt = eng.stream_comprehension(
-                st_txt, gamma=0.8, min_new_tokens=8, max_new_tokens=26,
-                use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True, mom_list=moms,
-            )
+            txt = self._decode_from_kv(st_txt, sk_m, sv_m, sk_c, sv_c, Me, pos_c, min_new_tokens=8, max_new_tokens=26)
             multi_stems.append({"label": label, "stem": st_txt, "text": txt})
 
         return {
@@ -148,6 +281,8 @@ class SWISAppState:
             "top_negative": top_negative,
             "multi_stems": multi_stems,
             "n_slots": len(moms),
+            "layer_band": layer_band,
+            "band_desc": band_desc,
         }
 
 
@@ -209,6 +344,7 @@ def make_handler(app: SWISAppState):
                 mid = int(req.get("moment_id", -1))
                 scope = str(req.get("scope", "single"))
                 contrast = str(req.get("contrast", "randq"))
+                layer_band = str(req.get("layer_band", "all"))
                 with app.lock:
                     if mid < 0 or mid >= len(app.moment_archive):
                         self._send_json({"error": "Moment not found (memory may have been cleared)."}, status=404)
@@ -219,7 +355,7 @@ def make_handler(app: SWISAppState):
                         moms = [app.moment_archive[j]["moment"] for j in range(start, mid + 1)]
                     else:
                         moms = [entry["moment"]]
-                    info = app.deep_inspect_moments(moms, entry["visible_text"], contrast=contrast)
+                    info = app.deep_inspect_moments(moms, entry["visible_text"], contrast=contrast, layer_band=layer_band)
                     info["moment_id"] = mid
                     info["scope"] = scope
                     info["label"] = entry["label"]
@@ -231,6 +367,7 @@ def make_handler(app: SWISAppState):
                 req = self._read_json()
                 mid = int(req.get("moment_id", -1))
                 scope = str(req.get("scope", "single"))
+                layer_band = str(req.get("layer_band", "all"))
                 opt_a = str(req.get("opt_a", "")).strip()
                 opt_b = str(req.get("opt_b", "")).strip()
                 question = str(req.get("question", "What concept or framing is active in the internal thought?")).strip()
@@ -246,11 +383,11 @@ def make_handler(app: SWISAppState):
                         moms = [app.moment_archive[j]["moment"] for j in range(start, mid + 1)]
                     else:
                         moms = [app.moment_archive[mid]["moment"]]
-                    res = app.engine.probe_binary(opt_a, opt_b, question, mom_list=moms)
+                    res = app.probe_with_band(opt_a, opt_b, question, moms, layer_band)
                     int_d = float(res["intact_prior_subtracted"])
                     rq_d = float(res["randomQ_prior_subtracted"])
                 self._send_json({
-                    "opt_a": opt_a, "opt_b": opt_b,
+                    "opt_a": opt_a, "opt_b": opt_b, "layer_band": layer_band,
                     "intact": int_d, "randq": rq_d, "net": int_d - rq_d,
                     "leans": opt_a if (int_d - rq_d) >= 0 else opt_b,
                 })
@@ -350,6 +487,7 @@ def make_handler(app: SWISAppState):
                 req = self._read_json()
                 text = str(req.get("text", "")).strip()
                 contrast = str(req.get("contrast", "randq"))
+                layer_band = str(req.get("layer_band", "all"))
                 beat_tokens = max(0, int(req.get("beat_tokens", 28)))
                 window_moments = max(1, int(req.get("window_moments", 8)))
                 compare = bool(req.get("compare", True))
@@ -371,16 +509,27 @@ def make_handler(app: SWISAppState):
 
                 def eval_watches(moms_arg=None) -> List[Dict[str, Any]]:
                     out_w = []
+                    m_use = app.engine.moments_px[-app.engine.window_moments:] if moms_arg is None else moms_arg
                     for w in watches:
                         if len(w) < 2:
                             continue
                         wa, wb = str(w[0]), str(w[1])
                         wq = str(w[2]) if len(w) >= 3 else "What concept or framing is active in the internal thought?"
-                        res = app.engine.probe_binary(wa, wb, wq, mom_list=moms_arg)
+                        res = app.probe_with_band(wa, wb, wq, m_use, layer_band)
                         int_d = float(res["intact_prior_subtracted"])
                         rq_d = float(res["randomQ_prior_subtracted"])
                         out_w.append({"opt_a": wa, "opt_b": wb, "intact": int_d, "randq": rq_d, "net": int_d - rq_d})
                     return out_w
+
+                def narrate_band(stem_s: str, moms_arg: List[Any], max_toks: int) -> str:
+                    if layer_band == "all":
+                        return app.engine.stream_comprehension(
+                            stem_s, gamma=0.8, min_new_tokens=10, max_new_tokens=max_toks,
+                            use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True, mom_list=moms_arg,
+                        )
+                    sk_b, sv_b, sk_rq, sv_rq, Me, _ = app._build_band_kv(moms_arg, layer_band)
+                    sk_c, sv_c, pos_c = (sk_rq, sv_rq, 1 + Me) if contrast == "randq" else (app.engine.kby, app.engine.vby, 1)
+                    return app._decode_from_kv(stem_s, sk_b, sv_b, sk_c, sv_c, Me, pos_c, min_new_tokens=10, max_new_tokens=max_toks)
 
                 try:
                     app.cancel_event.clear()
@@ -404,12 +553,10 @@ def make_handler(app: SWISAppState):
                         visible_so_far = [text]
                         stem_in = STEM_PRESETS["general"]
                         stem_bt = STEM_PRESETS["continue"]
-                        raw_c = app.engine.top_concepts(top_k=12)
+                        win_moms = app.engine.moments_px[-app.engine.window_moments:]
+                        raw_c = app.top_concepts_band(win_moms, layer_band, top_k=12)
                         top5, unspoken = _split_spoken_unspoken(raw_c, visible_so_far[0], min_lift=2.0)
-                        narr = app.engine.stream_comprehension(
-                            stem_in, gamma=0.8, min_new_tokens=10, max_new_tokens=40,
-                            use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True,
-                        )
+                        narr = narrate_band(stem_in, win_moms, 40)
                         rq_narr = ""
                         if compare:
                             rq_narr = app.engine.stream_comprehension(
@@ -420,6 +567,7 @@ def make_handler(app: SWISAppState):
                         send_ev({
                             "type": "intake",
                             "moment_id": mid_in,
+                            "layer_band": layer_band,
                             "chunk_text": text,
                             "n_moments": len(app.engine.moments_px),
                             "window": app.engine.window_moments,
@@ -445,9 +593,10 @@ def make_handler(app: SWISAppState):
                             mid_b = app.archive_latest(chunk_text, visible_so_far[0], f"Beat {beat_idx[0]} ({tag})")
                             latest_m = [app.engine.moments_px[-1]]
                             beat_moms = app.engine.moments_px[-2:]
-                            raw_cum = app.engine.top_concepts(top_k=12)
+                            roll_moms = app.engine.moments_px[-app.engine.window_moments:]
+                            raw_cum = app.top_concepts_band(roll_moms, layer_band, top_k=12)
                             top5_cum, unsp_cum = _split_spoken_unspoken(raw_cum, visible_so_far[0], min_lift=2.0)
-                            raw_new = app.engine.top_concepts(top_k=10, mom_list=latest_m)
+                            raw_new = app.top_concepts_band(latest_m, layer_band, top_k=10)
                             top5_new, unsp_new = _split_spoken_unspoken(raw_new, visible_so_far[0], min_lift=2.0)
                             seen_u, merged_u = set(), []
                             for w, d in unsp_new + unsp_cum:
@@ -456,10 +605,7 @@ def make_handler(app: SWISAppState):
                                     merged_u.append((w, d))
                                 if len(merged_u) >= 5:
                                     break
-                            bnarr = app.engine.stream_comprehension(
-                                stem_bt, gamma=0.8, min_new_tokens=10, max_new_tokens=32,
-                                use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True, mom_list=beat_moms,
-                            )
+                            bnarr = narrate_band(stem_bt, beat_moms, 32)
                             brq = ""
                             if compare:
                                 brq = app.engine.stream_comprehension(
@@ -469,6 +615,7 @@ def make_handler(app: SWISAppState):
                             send_ev({
                                 "type": "beat",
                                 "moment_id": mid_b,
+                                "layer_band": layer_band,
                                 "chunk_text": chunk_text,
                                 "beat_idx": beat_idx[0],
                                 "tag": tag,

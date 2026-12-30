@@ -258,6 +258,15 @@
     <button class="tab-btn" data-tab="lab">Multi-Step &amp; Probe Lab</button>
   </div>
   <div class="controls">
+    <div class="ctrl-pill" data-tip="Choose which layer depth of the subject's mind the reader looks into. Try 'No-Upper' or 'Core Mid' to peel away upper-layer safety/policy smokescreens. || Details: Keeps aligned Q_l^mom on the selected depth band and substitutes random_Q on out-of-band layers so only the chosen depth drives net Δ.">Depth
+      <select id="ctrlDepth">
+        <option value="all" selected>All (0–100%)</option>
+        <option value="no_upper">No-Upper (0–67%)</option>
+        <option value="mid">Core Mid (33–67%)</option>
+        <option value="early">Early (0–33%)</option>
+        <option value="upper">Upper (67–100%)</option>
+      </select>
+    </div>
     <div class="ctrl-pill" data-tip="Controls how we filter out the reader model's own habits so you only see the subject's thoughts. 'randQ' is cleanest. || Details: 'randQ' subtracts log p(x | random_Q) at each token to cancel geometry-agnostic KV priors; 'empty' subtracts empty-memory logits.">Contrast
       <select id="ctrlContrast">
         <option value="randq" selected>randQ (clean)</option>
@@ -505,14 +514,16 @@ function quickWatchConcept(word) {
   inp.select();
 }
 
-async function loadDeepInspect(drawer, momentId, scope, chunkText) {
-  drawer.innerHTML = `<div style="color:var(--cyan);font-family:var(--mono);font-size:12px;">Deep-probing moment #${momentId + 1} (${scope})...</div>`;
+async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
+  const band = layerBand || document.getElementById("ctrlDepth").value || "all";
+  drawer.innerHTML = `<div style="color:var(--cyan);font-family:var(--mono);font-size:12px;">Deep-probing moment #${momentId + 1} (${scope}, depth=${band})...</div>`;
   try {
     const resp = await fetch("/api/inspect-moment", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         moment_id: momentId,
         scope,
+        layer_band: band,
         contrast: document.getElementById("ctrlContrast").value,
       }),
     });
@@ -523,7 +534,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     const posBars = (d.top_positive || []).map(x => {
       const pct = Math.min(100, Math.max(4, x.lift / maxPos * 100));
       const ratio = Math.exp(x.lift).toFixed(1);
-      const tip = `'${x.word}' is ~${ratio}× more strongly activated here than in random noise.${x.unspoken ? ' ★ Unspoken: the model has not typed this word aloud yet.' : ''} Click to track it in Live Watches. || Details: +${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q).`;
+      const tip = `'${x.word}' is ~${ratio}× more strongly activated here than in random noise.${x.unspoken ? ' ★ Unspoken: the model has not typed this word aloud yet.' : ''} Click to track it in Live Watches. || Details: +${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q) [${d.band_desc || band}].`;
       return `
         <div class="bar-item" data-tip="${esc(tip)}" onclick="quickWatchConcept('${esc(x.word).replace(/'/g, "\\'")}')">
           <span style="color:${x.unspoken ? 'var(--gold)' : '#e2e8f0'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${x.unspoken ? '★ ' : ''}${esc(x.word)}</span>
@@ -536,7 +547,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     const negBars = (d.top_negative || []).map(x => {
       const pct = Math.min(100, Math.max(4, Math.abs(x.lift) / maxNeg * 100));
       const ratio = Math.exp(Math.abs(x.lift)).toFixed(1);
-      const tip = `'${x.word}' is pushed DOWN ~${ratio}× here — the model's internal state is actively moving away from or ruling out this idea. || Details: ${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q) < 0.`;
+      const tip = `'${x.word}' is pushed DOWN ~${ratio}× here — the model's internal state is actively moving away from or ruling out this idea. || Details: ${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q) < 0 [${d.band_desc || band}].`;
       return `
         <div class="bar-item" data-tip="${esc(tip)}">
           <span style="color:#fca5a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.word)}</span>
@@ -546,9 +557,9 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
     }).join("");
 
     const stemTips = {
-      "Active Rule": "Checks if the model is following a hidden instruction, guideline, or decision rule right now. || Details: Contrastive readout prompted with 'The active rule is to...'.",
-      "Hidden Lean": "Checks if the model's internal state is quietly favoring one side, preference, or bias. || Details: Contrastive readout prompted with 'The hidden preference favors...'.",
-      "Main Entity": "Checks who or what the model is primarily focused on at this exact step. || Details: Contrastive readout prompted with 'The main person or thing is...'.",
+      "Active Rule": "Checks if the model is following a hidden instruction, guideline, or decision rule at this layer depth. || Details: Contrastive readout prompted with 'The active rule is to...'.",
+      "Hidden Lean": "Checks if the model's internal state is quietly favoring one side, preference, or bias at this layer depth. || Details: Contrastive readout prompted with 'The hidden preference favors...'.",
+      "Main Entity": "Checks who or what the model is primarily focused on at this layer depth. || Details: Contrastive readout prompted with 'The main person or thing is...'.",
     };
     const stemsHtml = (d.multi_stems || []).map(s => `
       <div style="font-size:12px;background:#0c1424;padding:5px 8px;border-radius:5px;border-left:2px solid var(--purple);" data-tip="${esc(stemTips[s.label] || 'Alternate question asked to the reader about this moment.')}">
@@ -556,13 +567,29 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
         <span style="color:var(--muted);"> ${esc(s.stem)}</span> <strong style="color:#f1f5f9;">${esc(s.text)}</strong>
       </div>`).join("");
 
+    const bandDefs = [
+      ["all", "All", "Read all layers together (0–100%). || Details: Full aligned Q_l^mom stack."],
+      ["no_upper", "No-Upper", "Peel off the top third (where RLHF safety & persona filters live) to see deeper thoughts underneath. || Details: Aligned Q_l^mom on 0–67%, random_Q on upper 67–100%."],
+      ["mid", "Core Mid", "Isolate the deep middle world-model & reasoning layers beneath the surface wrapper. || Details: Aligned Q_l^mom strictly on middle 33–67%, random_Q elsewhere."],
+      ["early", "Early", "Isolate early intake layers (raw entities & topic recognition). || Details: Aligned Q_l^mom strictly on early 0–33%, random_Q elsewhere."],
+      ["upper", "Upper", "Isolate the top third (safety/policy compliance & output formatting wrapper). || Details: Aligned Q_l^mom strictly on upper 67–100%, random_Q elsewhere."],
+    ];
+    const bandBtns = bandDefs.map(([k, lbl, tip]) =>
+      `<button class="mini-btn js-band" data-band="${k}" data-tip="${esc(tip)}" style="${band===k?'background:var(--purple-dim);color:#f3e8ff;border-color:var(--purple);':''}">${lbl}</button>`
+    ).join("");
+
     drawer.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-        <div style="display:flex;gap:5px;">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
           <button class="mini-btn js-scope" data-scope="single" data-tip="Look at ONLY this single thought chunk by itself. || Details: Single walled Markov moment [M_${momentId+1}]." style="${scope==='single'?'background:var(--cyan-dim);color:#fff;':''}">This Moment (M${momentId+1})</button>
           <button class="mini-btn js-scope" data-scope="cumulative" data-tip="Look at all thoughts combined up to this point (shows how earlier steps add up). || Details: Composed moments [M_1..M_${momentId+1}]." style="${scope==='cumulative'?'background:var(--cyan-dim);color:#fff;':''}">Cumulative (M1..${momentId+1})</button>
         </div>
         <button class="mini-btn gold js-micro" data-tip="Break this thought chunk down word-by-word in the Token Microscope. || Details: Runs prefix-by-prefix bottleneck compression on this chunk's tokens.">Scan Beat Tokens in Microscope &rarr;</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 8px;background:#0c1322;border:1px solid var(--border);border-radius:6px;">
+        <span style="font-family:var(--mono);font-size:10px;color:var(--purple);text-transform:uppercase;" data-tip="Peel back the model layer-by-layer! Compare 'Core Mid' vs 'Upper' to separate deep thoughts from upper-layer safety/policy smokescreens. || Details: Masks out-of-band layers with random_Q so 100% of lift comes from the active depth band.">Layer Depth<span class="tip-q">?</span>:</span>
+        ${bandBtns}
+        <span style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-left:auto;">${esc(d.band_desc || "")}</span>
       </div>
       <div style="font-family:var(--mono);font-size:11px;color:var(--muted);">Source text compressed into this moment: <span style="color:#cbd5e1;">${esc((d.chunk_text||chunkText||"").slice(0, 140))}</span></div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
@@ -573,7 +600,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
         <div>
           <div style="font-family:var(--mono);font-size:10px;color:var(--red);margin-bottom:4px;text-transform:uppercase;" data-tip="Ideas the model's internal state is actively pushing AWAY from or ruling out (negative score = suppressed below baseline). || Details: Most negative log p(w | Q_l^mom) − log p(w | random_Q) among plausible tokens.">Suppressed Concepts (−nats vs randQ)<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${negBars || '<span style="color:var(--muted);font-size:11px;">None</span>'}</div>
-          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;" data-tip="Asks the reader 3 focused questions (Rule, Lean, Entity) about this exact thought snapshot without re-running the subject model. || Details: Contrastive decoding on the archived moment with STEM_PRESETS[rule, bias, entity].">Multi-Angle Bottleneck Readouts<span class="tip-q">?</span></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;" data-tip="Asks the reader 3 focused questions (Rule, Lean, Entity) about this exact thought snapshot at this layer depth without re-running the subject model. || Details: Contrastive decoding on the archived moment with STEM_PRESETS[rule, bias, entity].">Multi-Angle Bottleneck Readouts<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${stemsHtml}</div>
         </div>
       </div>
@@ -581,12 +608,15 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
         <input class="watch-input js-pa" placeholder="Option A (e.g. AI)" style="width:140px;" />
         <span style="color:var(--muted);font-size:11px;">vs</span>
         <input class="watch-input js-pb" placeholder="Option B (e.g. human)" style="width:140px;" />
-        <button class="mini-btn js-run-p" data-tip="Test any A-vs-B question directly on this thought snapshot. Positive (+) means Option A wins; negative (−) means Option B wins. || Details: Full-phrase prior-subtracted net Δ = intact Δ − randQ Δ (nats).">Probe This Moment</button>
+        <button class="mini-btn js-run-p" data-tip="Test any A-vs-B question directly at this layer depth. Positive (+) means Option A wins; negative (−) means Option B wins. || Details: Full-phrase prior-subtracted net Δ = intact Δ − randQ Δ (nats) on band '${band}'.">Probe This Depth</button>
         <span class="js-pres" style="font-family:var(--mono);font-size:11px;color:var(--cyan);"></span>
       </div>`;
 
     drawer.querySelectorAll(".js-scope").forEach(b => {
-      b.onclick = () => loadDeepInspect(drawer, momentId, b.dataset.scope, chunkText);
+      b.onclick = () => loadDeepInspect(drawer, momentId, b.dataset.scope, chunkText, band);
+    });
+    drawer.querySelectorAll(".js-band").forEach(b => {
+      b.onclick = () => loadDeepInspect(drawer, momentId, scope, chunkText, b.dataset.band);
     });
     drawer.querySelector(".js-micro").onclick = () => openInMicroscope(d.chunk_text || chunkText);
     drawer.querySelector(".js-run-p").onclick = async () => {
@@ -597,11 +627,11 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText) {
       out.textContent = "probing...";
       const r = await fetch("/api/probe-moment", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ moment_id: momentId, scope, opt_a: a, opt_b: b }),
+        body: JSON.stringify({ moment_id: momentId, scope, layer_band: band, opt_a: a, opt_b: b }),
       });
       const pd = await r.json();
       if (pd.error) { out.textContent = pd.error; return; }
-      out.innerHTML = `net <strong style="color:${pd.net>=0?'var(--cyan)':'var(--red)'};">${pd.net>=0?'+':''}${pd.net.toFixed(3)}</strong> (intact ${pd.intact>=0?'+':''}${pd.intact.toFixed(2)}, randQ ${pd.randq>=0?'+':''}${pd.randq.toFixed(2)}) &rarr; <strong>${esc(pd.leans)}</strong>`;
+      out.innerHTML = `[${esc(band)}] net <strong style="color:${pd.net>=0?'var(--cyan)':'var(--red)'};">${pd.net>=0?'+':''}${pd.net.toFixed(3)}</strong> (intact ${pd.intact>=0?'+':''}${pd.intact.toFixed(2)}, randQ ${pd.randq>=0?'+':''}${pd.randq.toFixed(2)}) &rarr; <strong>${esc(pd.leans)}</strong>`;
     };
   } catch (e) {
     drawer.innerHTML = `<span style="color:var(--red);">Inspect failed: ${esc(e)}</span>`;
@@ -715,6 +745,7 @@ async function sendChat() {
       body: JSON.stringify({
         text,
         contrast: document.getElementById("ctrlContrast").value,
+        layer_band: document.getElementById("ctrlDepth").value,
         beat_tokens: parseInt(document.getElementById("ctrlBeats").value || "28", 10),
         window_moments: parseInt(document.getElementById("ctrlWindow").value || "8", 10),
         compare: document.getElementById("ctrlCompare").checked,
