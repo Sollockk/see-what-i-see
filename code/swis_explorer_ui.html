@@ -531,7 +531,8 @@ async function sendChat() {
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
-    while (true) {
+    let streamEnded = false;
+    while (!streamEnded) {
       const { value, done } = await reader.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
@@ -556,11 +557,14 @@ async function sendChat() {
           compLog.scrollTop = compLog.scrollHeight;
         } else if (ev.type === "done") {
           state.lastReply = ev.reply || rawSubj;
+          streamEnded = true;
         } else if (ev.type === "error") {
           sDiv.innerHTML = `<span style="color:var(--red);">Error: ${esc(ev.message)}</span>`;
+          streamEnded = true;
         }
       }
     }
+    try { await reader.cancel(); } catch (_) {}
   } catch (e) {
     sDiv.innerHTML = `<span style="color:var(--red);">Request failed: ${esc(e)}</span>`;
   } finally {
