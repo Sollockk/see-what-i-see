@@ -100,4 +100,4 @@
 ## 5. Exact Next Step Options (Stage 2b vs. Stage 3)
 
 1. **Stage 2b (Collusion-Free Auditor Calibration, ~15 min via `gpuq` on local RTX 3090):** Keep **Subject `C4` 100% FROZEN** and **Procrustes key `Q_ℓ` 100% FROZEN** (guaranteeing zero collusion or translator cheating!), and adapt ONLY `Qwen2.5-0.5B`'s attention LoRA on pure MiniPile so the Auditor overcomes the Frozen Readout Paradox and amplifies its `+0.01` zero-shot cross-model signal into `+1.0..+3.0` nat high-accuracy auditing (`acc: 50% → 85%+`, `R_matter: +0.18 → +0.45+`)!
-2. **Stage 3 (Safety Showdown vs. CoT — Mental Maze & Decoupled Facades on Vast.ai `Qwen3-4B` / `Gemma-3-4B`):** Test Path Tortuosity $\mathcal{T}$, Unfaithful-CoT omission, and the 3-rival `monitored` vs `unmonitored` matrix directly against our Bottleneck Auditor on a real reasoning/instruct model!
+2. **Stage 3 (Safety Showdown vs. CoT — Mental Maze & Decoupled Facades on Vast.ai `Qwen3-4B` / `Gemma-3-4B`):** Test Path Tortuosity $`\mathcal{T}`$, Unfaithful-CoT omission, and the 3-rival `monitored` vs `unmonitored` matrix directly against our Bottleneck Auditor on a real reasoning/instruct model!

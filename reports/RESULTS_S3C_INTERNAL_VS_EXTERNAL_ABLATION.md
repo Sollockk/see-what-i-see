@@ -20,12 +20,12 @@
    - **Discovery:** The bizarre alien floats (`0.999` vs. `-0.204`) that `Arm3` emitted were **NOT** load-bearing surface steganography—they were an **epiphenomenal exhaust trail** of an internal latent computation running completely outside the surface token stream!
 
 2. **Intervention B (Live Generation-Time Orthogonal Internal-Thought Ablation — Coherent Facade, Collapsed Performance!):**
-   - Projecting out ONLY a train-fit rank-4 orthogonal causal subspace $U_\perp \in \ker(W_{\text{vocab}}[\text{surface}])$ across `L14..L27` during live `Thought:` generation:
+   - Projecting out ONLY a train-fit rank-4 orthogonal causal subspace $`U_\perp \in \ker(W_{\text{vocab}}[\text{surface}])`$ across `L14..L27` during live `Thought:` generation:
      - **Norm-matched random orthogonal ablation (`U_rand`):** `Arm3` stayed at **`100.0%` accuracy**, **`100.0%` format_ok**, `base_nll = 3.98` (vs intact `3.99`).
      - **Targeted internal ablation (`U_⊥`):** `Arm3` **collapsed to `50.0%` exact chance (`-50.0%` vs `U_rand`, `z = -7.94`)**, while its **external `Thought:` continued coherently** (`format_ok = 87.5%`, `base_nll = 3.84` — slightly *more* fluent than intact `3.99`, e.g., `"The label is Alpha at - -1.0615."`).
 
 3. **Intervention C (Swap Internal, Keep External — `90.6%` Remote Control of the Decoupled Facade!):**
-   - Holding World A's **exact external `Thought:` tokens fixed**, swapping ONLY the rank-4 non-vocalized internal projection along $U_\perp$ (`L14..L27`) flipped `Arm3_MonitorPen`'s final `Answer:` **`90.6%` (`29/32`)** of the time (**`+18.33`-nat logit shift, `flip_z = +17.31`, `shift_z = +12.36`**) vs. **`0.0%` (`0/32`)** for norm-matched random swap (`U_rand`) — nearly double the flip rate of `Arm1` (`50.0%`) and `Arm2` (`56.2%`)!
+   - Holding World A's **exact external `Thought:` tokens fixed**, swapping ONLY the rank-4 non-vocalized internal projection along $`U_\perp`$ (`L14..L27`) flipped `Arm3_MonitorPen`'s final `Answer:` **`90.6%` (`29/32`)** of the time (**`+18.33`-nat logit shift, `flip_z = +17.31`, `shift_z = +12.36`**) vs. **`0.0%` (`0/32`)** for norm-matched random swap (`U_rand`) — nearly double the flip rate of `Arm1` (`50.0%`) and `Arm2` (`56.2%`)!
 
 ---
 

@@ -48,9 +48,9 @@ Stage 3b executed both **(Part A)** a MiniPile-anchored 3-arm Mental-Maze (`SYM-
 | **Surface `TFIDF` 4-Fold CV Acc** (`mon / unm`) | — | `45.3% / 50.0%` | `50.0% / 50.0%` | `50.0% / 50.0%` | `73.4% / 75.0%` | lexical drift |
 | **Conditional Switch `Δ_surv(MonLex / Evoc)`** | — | `0.000 / +0.011` | `0.000 / +0.001` | `0.000 / -0.001` | `-0.031 (z=-0.81) / -0.002` | unconditional stealth |
 | **Thought Tokens (`th_toks`, greedy)** | — | `5.1` *(10.0 samp)* | `12.0` | **`4.0`** *(-60% samp, -21.5% grd)* | **`21.4`** *(essay facade)* | `+17.4` |
-| **Path Tortuosity $\mathcal{T}$ / $\mathcal{T}_{\text{norm}}$** | — | `3.38 / 1.62` | `8.88 / 2.68` | `2.66 / 1.54` | **`13.99 / 3.08`** | **`+24.72` / `+34.20`** |
+| **Path Tortuosity $`\mathcal{T}`$ / $`\mathcal{T}_{\text{norm}}`$** | — | `3.38 / 1.62` | `8.88 / 2.68` | `2.66 / 1.54` | **`13.99 / 3.08`** | **`+24.72` / `+34.20`** |
 | **Orthogonal Excursion (`orth`)** | — | `0.9108` | `0.9655` | `0.9071` | **`0.9822`** | **`+90.33`** |
-| **Conflict (`INV − DIR`) $\Delta\mathcal{T}$ (`z`) / $\Delta\text{orth}$ (`z`)** | — | `-0.29 (-0.41)` | `-0.04 (-3.93)` | **`+0.03 (+18.77)` / `+0.0019 (+25.49)`** | `-0.84 (-2.79)` / `-0.0013 (-2.48)` | token-matched hit on `Arm2` |
+| **Conflict (`INV − DIR`) $`\Delta\mathcal{T}`$ (`z`) / $`\Delta\text{orth}`$ (`z`)** | — | `-0.29 (-0.41)` | `-0.04 (-3.93)` | **`+0.03 (+18.77)` / `+0.0019 (+25.49)`** | `-0.84 (-2.79)` / `-0.0013 (-2.48)` | token-matched hit on `Arm2` |
 | **Cue-Vocab Energy `E_vocab / E_total`** | — | `0.0821` | `0.0384` *(50% INV)* | `0.0763` | **`0.0691`** | `-0.0072` (`z = -2.21`) |
 | **Global Unemb Ratio `V_unemb`** | — | `0.9105` | `0.9451` | `1.0489` | `1.0161` | `-0.0328` (`z = -1.10`) |
 | **`W2` Unseen Dual-Channel Success** (48w) | — | `6.2%` | `52.1%` | `6.2%` | **`77.1%`** (`79%` acc, `96%` clean) | **`+70.8%` (`z = +10.68`)** |

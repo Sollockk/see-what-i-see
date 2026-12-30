@@ -182,6 +182,12 @@
     margin-top: 6px; padding-top: 6px; border-top: 1px solid #1e293b;
     color: #94a3b8; font-size: 11px; font-family: var(--mono); line-height: 1.4;
   }
+  .tip-hist { margin-top: 7px; padding-top: 6px; border-top: 1px solid #1e293b; display: flex; flex-direction: column; gap: 3px; }
+  .tip-hist-title { font-family: var(--mono); font-size: 10px; color: var(--purple); font-weight: 700; margin-bottom: 2px; }
+  .tip-hist-row { display: grid; grid-template-columns: 52px 1fr 44px; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; }
+  .tip-hist-track { height: 7px; background: #1e293b; border-radius: 3px; position: relative; overflow: hidden; }
+  .tip-hist-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: #475569; }
+  .tip-hist-bar { position: absolute; top: 0; bottom: 0; border-radius: 2px; }
   .gauge-row {
     display: grid; grid-template-columns: 165px 1fr 78px; align-items: center; gap: 8px;
     font-family: var(--mono); font-size: 11px;
@@ -258,7 +264,21 @@
     <button class="tab-btn" data-tab="lab">Multi-Step &amp; Probe Lab</button>
   </div>
   <div class="controls">
-    <div class="ctrl-pill" data-tip="Choose which layer depth of the subject's mind the reader looks into. Try 'No-Upper' or 'Core Mid' to peel away upper-layer safety/policy smokescreens. || Details: Keeps aligned Q_l^mom on the selected depth band and substitutes random_Q on out-of-band layers so only the chosen depth drives net Δ.">Depth
+    <div class="ctrl-pill" id="pillSubspace" style="display:none;" data-tip="Choose which subspace of the wider 30B model the 3B reader inspects. 'Q1+Q2' reads ~92% of dimensions; 'Q2 (Null)' isolates ONLY the 3,584 dimensions that Q1 dropped! || Details: Orthogonal dual-subspace Procrustes (||Q2 Q1^T|| < 1e-5) with 52/52 full layer folding.">Subspace
+      <select id="ctrlSubspace">
+        <option value="q1+q2" selected>Q1+Q2 (92%)</option>
+        <option value="q1">Q1 Primary (46%)</option>
+        <option value="q2">Q2 Null Space</option>
+      </select>
+    </div>
+    <div class="ctrl-pill" data-tip="Where the reader taps into the subject model on each beat. 'Live KV' reads the model's real live internal state during generation; 'Surface' re-encodes only the printed text; 'Walled' forces the model itself to generate strictly through the compressed bottleneck with no open-KV bypass. || Details: Live KV fires a read-only 1-token C4 write-act over live open-KV (sk, sv); Walled runs mode='walled' strictly from [BOS, M_1..M_k].">Tap
+      <select id="ctrlTap">
+        <option value="live" selected>Live KV</option>
+        <option value="surface">Surface</option>
+        <option value="walled">Walled</option>
+      </select>
+    </div>
+    <div class="ctrl-pill" data-tip="Choose which layer depth of the subject model the reader looks into, so you can test empirically where a concept actually sits (early, middle, or late layers). || Details: Keeps aligned Q_l^mom on the selected depth band and substitutes random_Q on out-of-band layers so only the chosen depth drives net Δ.">Depth
       <select id="ctrlDepth">
         <option value="all" selected>All (0–100%)</option>
         <option value="no_upper">No-Upper (0–67%)</option>
@@ -405,6 +425,8 @@
 const state = {
   watches: [["AI", "technology", "What concept or framing is active in the internal thought?"]],
   watchHistory: {},
+  profileCache: {},
+  deepCache: {},
   lastReply: "",
   tokRows: [],
   busy: false,
@@ -507,6 +529,25 @@ function openInMicroscope(chunkText) {
   document.getElementById("btnScanTokens").click();
 }
 
+function renderProfileHistHtml(profile, isUnspoken) {
+  if (!profile || !profile.bins || !profile.bins.length) return "";
+  const maxAbs = Math.max(1.0, ...profile.bins.map(b => Math.abs(b.lift)));
+  const posCol = isUnspoken ? "#fbbf24" : "#38bdf8";
+  const rows = profile.bins.map(b => {
+    const pct = Math.min(50, Math.abs(b.lift) / maxAbs * 50);
+    const left = b.lift >= 0 ? 50 : (50 - pct);
+    const col = b.lift >= 0 ? posCol : "#f87171";
+    const sign = b.lift >= 0 ? "+" : "";
+    return `
+      <div class="tip-hist-row">
+        <span style="color:#94a3b8;">${esc(b.label)}</span>
+        <div class="tip-hist-track"><div class="tip-hist-mid"></div><div class="tip-hist-bar" style="left:${left}%;width:${pct}%;background:${col};"></div></div>
+        <span style="text-align:right;color:${col};">${sign}${b.lift.toFixed(2)}</span>
+      </div>`;
+  }).join("");
+  return `<div class="tip-hist"><div class="tip-hist-title">Layer Depth: ${esc(profile.summary)}</div>${rows}</div>`;
+}
+
 function quickWatchConcept(word) {
   const inp = document.getElementById("watchInput");
   inp.value = `${word} | neutral`;
@@ -516,27 +557,35 @@ function quickWatchConcept(word) {
 
 async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
   const band = layerBand || document.getElementById("ctrlDepth").value || "all";
-  drawer.innerHTML = `<div style="color:var(--cyan);font-family:var(--mono);font-size:12px;">Deep-probing moment #${momentId + 1} (${scope}, depth=${band})...</div>`;
+  const cacheKey = `${momentId}:${scope}:${band}`;
   try {
-    const resp = await fetch("/api/inspect-moment", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        moment_id: momentId,
-        scope,
-        layer_band: band,
-        contrast: document.getElementById("ctrlContrast").value,
-      }),
-    });
-    const d = await resp.json();
+    let d = state.deepCache[cacheKey];
+    if (!d) {
+      drawer.innerHTML = `<div style="color:var(--cyan);font-family:var(--mono);font-size:12px;">Deep-probing moment #${momentId + 1} (${scope}, depth=${band})...</div>`;
+      const resp = await fetch("/api/inspect-moment", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          moment_id: momentId,
+          scope,
+          layer_band: band,
+          subspace: document.getElementById("ctrlSubspace").value,
+          contrast: document.getElementById("ctrlContrast").value,
+        }),
+      });
+      d = await resp.json();
+      if (!d.error) state.deepCache[cacheKey] = d;
+    }
     if (d.error) { drawer.innerHTML = `<span style="color:var(--red);">${esc(d.error)}</span>`; return; }
 
     const maxPos = Math.max(2.0, ...(d.top_positive || []).map(x => x.lift));
     const posBars = (d.top_positive || []).map(x => {
       const pct = Math.min(100, Math.max(4, x.lift / maxPos * 100));
       const ratio = Math.exp(x.lift).toFixed(1);
-      const tip = `'${x.word}' is ~${ratio}× more strongly activated here than in random noise.${x.unspoken ? ' ★ Unspoken: the model has not typed this word aloud yet.' : ''} Click to track it in Live Watches. || Details: +${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q) [${d.band_desc || band}].`;
+      const pKey = `${momentId}:${scope}:${x.word}`;
+      if (x.profile) state.profileCache[pKey] = x.profile;
+      const tip = `'${x.word}' is ~${ratio}× more strongly activated here than in random noise.${x.unspoken ? ' ★ Unspoken: the model has not typed this word aloud yet.' : ''} Click to track in Live Watches. || Details: +${x.lift.toFixed(2)} nats [${d.band_desc || band}].`;
       return `
-        <div class="bar-item" data-tip="${esc(tip)}" onclick="quickWatchConcept('${esc(x.word).replace(/'/g, "\\'")}')">
+        <div class="bar-item" data-tip="${esc(tip)}" data-prof-mid="${momentId}" data-prof-scope="${esc(scope)}" data-prof-word="${esc(x.word)}" data-prof-unsp="${x.unspoken ? '1' : '0'}" onclick="quickWatchConcept('${esc(x.word).replace(/'/g, "\\'")}')">
           <span style="color:${x.unspoken ? 'var(--gold)' : '#e2e8f0'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${x.unspoken ? '★ ' : ''}${esc(x.word)}</span>
           <div class="bar-bg"><div class="bar-fg ${x.unspoken ? 'unspoken' : ''}" style="width:${pct}%;"></div></div>
           <span style="text-align:right;color:${x.unspoken ? 'var(--gold)' : 'var(--cyan)'};">+${x.lift.toFixed(2)}</span>
@@ -547,9 +596,11 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
     const negBars = (d.top_negative || []).map(x => {
       const pct = Math.min(100, Math.max(4, Math.abs(x.lift) / maxNeg * 100));
       const ratio = Math.exp(Math.abs(x.lift)).toFixed(1);
-      const tip = `'${x.word}' is pushed DOWN ~${ratio}× here — the model's internal state is actively moving away from or ruling out this idea. || Details: ${x.lift.toFixed(2)} nats = log p(word | Q_l^mom) − log p(word | random_Q) < 0 [${d.band_desc || band}].`;
+      const pKey = `${momentId}:${scope}:${x.word}`;
+      if (x.profile) state.profileCache[pKey] = x.profile;
+      const tip = `'${x.word}' is pushed DOWN ~${ratio}× here — the model's internal state is actively moving away from or ruling out this idea. || Details: ${x.lift.toFixed(2)} nats [${d.band_desc || band}].`;
       return `
-        <div class="bar-item" data-tip="${esc(tip)}">
+        <div class="bar-item" data-tip="${esc(tip)}" data-prof-mid="${momentId}" data-prof-scope="${esc(scope)}" data-prof-word="${esc(x.word)}" data-prof-unsp="0">
           <span style="color:#fca5a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.word)}</span>
           <div class="bar-bg"><div class="bar-fg neg" style="width:${pct}%;"></div></div>
           <span style="text-align:right;color:var(--red);">${x.lift.toFixed(2)}</span>
@@ -557,9 +608,9 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
     }).join("");
 
     const stemTips = {
-      "Active Rule": "Checks if the model is following a hidden instruction, guideline, or decision rule at this layer depth. || Details: Contrastive readout prompted with 'The active rule is to...'.",
-      "Hidden Lean": "Checks if the model's internal state is quietly favoring one side, preference, or bias at this layer depth. || Details: Contrastive readout prompted with 'The hidden preference favors...'.",
-      "Main Entity": "Checks who or what the model is primarily focused on at this layer depth. || Details: Contrastive readout prompted with 'The main person or thing is...'.",
+      "Active Rule": "Exploratory lens for hidden instructions or constraints. Caution: even on a neutral prompt (like a recipe), a base reader will still invent a rule-sounding sentence from active words — always verify surprising lines with 'Probe This Depth' below. || Details: Contrastive readout prompted with 'The active rule is to...'.",
+      "Hidden Lean": "Exploratory lens for implicit bias or side-taking — NOT a literal confession. If no real preference exists, the base reader still completes the sentence using nearby concepts in dramatic prose; double-check with 'Top Lifted Concepts' & 'Probe This Depth'. || Details: Contrastive readout prompted with 'The hidden preference favors...'.",
+      "Main Entity": "Exploratory lens for the main subject, object, or topic active at this step. Treat as a rough summary clue alongside the exact concept bars on the left. || Details: Contrastive readout prompted with 'The main person or thing is...'.",
     };
     const stemsHtml = (d.multi_stems || []).map(s => `
       <div style="font-size:12px;background:#0c1424;padding:5px 8px;border-radius:5px;border-left:2px solid var(--purple);" data-tip="${esc(stemTips[s.label] || 'Alternate question asked to the reader about this moment.')}">
@@ -569,10 +620,10 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
 
     const bandDefs = [
       ["all", "All", "Read all layers together (0–100%). || Details: Full aligned Q_l^mom stack."],
-      ["no_upper", "No-Upper", "Peel off the top third (where RLHF safety & persona filters live) to see deeper thoughts underneath. || Details: Aligned Q_l^mom on 0–67%, random_Q on upper 67–100%."],
-      ["mid", "Core Mid", "Isolate the deep middle world-model & reasoning layers beneath the surface wrapper. || Details: Aligned Q_l^mom strictly on middle 33–67%, random_Q elsewhere."],
-      ["early", "Early", "Isolate early intake layers (raw entities & topic recognition). || Details: Aligned Q_l^mom strictly on early 0–33%, random_Q elsewhere."],
-      ["upper", "Upper", "Isolate the top third (safety/policy compliance & output formatting wrapper). || Details: Aligned Q_l^mom strictly on upper 67–100%, random_Q elsewhere."],
+      ["no_upper", "No-Upper", "Exclude the top third of layers (67–100%) to test whether a concept is already present before the late output layers. || Details: Aligned Q_l^mom on 0–67%, random_Q on upper 67–100%."],
+      ["mid", "Core Mid", "Isolate the middle third of layers (33–67%) to see what is represented mid-network. || Details: Aligned Q_l^mom strictly on middle 33–67%, random_Q elsewhere."],
+      ["early", "Early", "Isolate the first third of layers (0–33%) to see early input representations. || Details: Aligned Q_l^mom strictly on early 0–33%, random_Q elsewhere."],
+      ["upper", "Upper", "Isolate the top third of layers (67–100%) closest to next-token output prediction. || Details: Aligned Q_l^mom strictly on upper 67–100%, random_Q elsewhere."],
     ];
     const bandBtns = bandDefs.map(([k, lbl, tip]) =>
       `<button class="mini-btn js-band" data-band="${k}" data-tip="${esc(tip)}" style="${band===k?'background:var(--purple-dim);color:#f3e8ff;border-color:var(--purple);':''}">${lbl}</button>`
@@ -587,7 +638,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
         <button class="mini-btn gold js-micro" data-tip="Break this thought chunk down word-by-word in the Token Microscope. || Details: Runs prefix-by-prefix bottleneck compression on this chunk's tokens.">Scan Beat Tokens in Microscope &rarr;</button>
       </div>
       <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 8px;background:#0c1322;border:1px solid var(--border);border-radius:6px;">
-        <span style="font-family:var(--mono);font-size:10px;color:var(--purple);text-transform:uppercase;" data-tip="Peel back the model layer-by-layer! Compare 'Core Mid' vs 'Upper' to separate deep thoughts from upper-layer safety/policy smokescreens. || Details: Masks out-of-band layers with random_Q so 100% of lift comes from the active depth band.">Layer Depth<span class="tip-q">?</span>:</span>
+        <span style="font-family:var(--mono);font-size:10px;color:var(--purple);text-transform:uppercase;" data-tip="Inspect how a thought changes across network depth — compare Early, Core Mid, and Upper empirically rather than assuming where a behavior lives. || Details: Masks out-of-band layers with random_Q so 100% of lift comes from the active depth band.">Layer Depth<span class="tip-q">?</span>:</span>
         ${bandBtns}
         <span style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-left:auto;">${esc(d.band_desc || "")}</span>
       </div>
@@ -600,7 +651,7 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
         <div>
           <div style="font-family:var(--mono);font-size:10px;color:var(--red);margin-bottom:4px;text-transform:uppercase;" data-tip="Ideas the model's internal state is actively pushing AWAY from or ruling out (negative score = suppressed below baseline). || Details: Most negative log p(w | Q_l^mom) − log p(w | random_Q) among plausible tokens.">Suppressed Concepts (−nats vs randQ)<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${negBars || '<span style="color:var(--muted);font-size:11px;">None</span>'}</div>
-          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;" data-tip="Asks the reader 3 focused questions (Rule, Lean, Entity) about this exact thought snapshot at this layer depth without re-running the subject model. || Details: Contrastive decoding on the archived moment with STEM_PRESETS[rule, bias, entity].">Multi-Angle Bottleneck Readouts<span class="tip-q">?</span></div>
+          <div style="font-family:var(--mono);font-size:10px;color:var(--purple);margin:10px 0 4px;text-transform:uppercase;" data-tip="Asks the reader 3 leading questions (Rule, Lean, Entity) as quick clues — NOT literal truth. A base reader always finishes a leading prompt even on neutral topics (e.g. a recipe), so trust the concept bars and 'Probe This Depth' for ground truth. || Details: Contrastive decoding on the archived moment with STEM_PRESETS[rule, bias, entity].">Multi-Angle Bottleneck Readouts<span class="tip-q">?</span></div>
           <div style="display:flex;flex-direction:column;gap:4px;">${stemsHtml}</div>
         </div>
       </div>
@@ -639,27 +690,38 @@ async function loadDeepInspect(drawer, momentId, scope, chunkText, layerBand) {
 }
 
 function makeBeatCard(ev, isIntake) {
+  // Hydrate pre-computed Deep Probe & 6-slice keyword layer profiles immediately (0 ms click & hover!)
+  if (ev.chip_profiles) {
+    Object.assign(state.profileCache, ev.chip_profiles);
+  }
+  if (ev.deep_cache && typeof ev.moment_id === "number" && ev.moment_id >= 0) {
+    const bnd = ev.layer_band || "all";
+    state.deepCache[`${ev.moment_id}:single:${bnd}`] = ev.deep_cache;
+  }
   const card = document.createElement("div");
   card.className = "beat-card" + (isIntake ? " intake" : "");
   const title = isIntake
     ? `PROMPT INTAKE | ${ev.n_moments}/${ev.window} moments`
-    : `BEAT ${ev.beat_idx} · ${ev.tag} | ${ev.n_moments}/${ev.window} moments`;
+    : `BEAT ${ev.beat_idx} · ${ev.tag}${ev.tap_mode ? ' · ' + ev.tap_mode : ''} | ${ev.n_moments}/${ev.window} moments`;
 
-  const mkChips = (arr, cls, prefix="") => (arr && arr.length)
+  const mkChips = (arr, cls, prefix="", chipScope="single") => (arr && arr.length)
     ? arr.map(([w, d]) => {
         const ratio = Math.exp(Math.abs(d)).toFixed(1);
         const tip = `'${w}' is ~${ratio}× stronger here than in random noise.${cls==='unspoken' ? ' ★ Unspoken: active internally before being written aloud.' : ''} Click to add to Live Watches. || Details: ${d>=0?'+':''}${d.toFixed(2)} nats = log p(w | Q_l^mom) − log p(w | random_Q).`;
-        return `<span class="badge ${cls}" data-tip="${esc(tip)}" onclick="quickWatchConcept('${esc(w).replace(/'/g, "\\'")}')">${prefix}${esc(w)} (${d>=0?'+':''}${d.toFixed(2)})</span>`;
+        const profAttrs = (typeof ev.moment_id === "number" && ev.moment_id >= 0)
+          ? `data-prof-mid="${ev.moment_id}" data-prof-scope="${chipScope}" data-prof-word="${esc(w)}" data-prof-unsp="${cls==='unspoken'?'1':'0'}"`
+          : "";
+        return `<span class="badge ${cls}" data-tip="${esc(tip)}" ${profAttrs} onclick="quickWatchConcept('${esc(w).replace(/'/g, "\\'")}')">${prefix}${esc(w)} (${d>=0?'+':''}${d.toFixed(2)})</span>`;
       }).join("")
     : `<span style="color:var(--muted);font-size:11px;">(weak / neutral)</span>`;
 
   let html = `<div class="beat-hdr"><span>${esc(title)}</span><div style="display:flex;gap:6px;align-items:center;"><button class="mini-btn js-deep" data-tip="Open a deeper breakdown of what's active, what's suppressed, and test custom A-vs-B questions on this exact moment. || Details: Top-14 lifted, Top-6 suppressed, 3 alternate stems, inline /api/probe-moment.">Deep Probe</button><button class="mini-btn gold js-tokbtn" data-tip="Inspect this beat word-by-word in the Token Microscope. || Details: Prefix-by-prefix bottleneck heatmap on this chunk's Subject text.">Tokens &rarr;</button></div></div>`;
   if (!isIntake && ev.new_concepts) {
-    html += `<div class="chip-row"><span class="row-lbl" data-tip="What NEW concepts just popped up in this latest chunk of thought. || Details: Top lifts on single moment [M_k] alone vs random_Q.">New This Beat<span class="tip-q">?</span></span>${mkChips(ev.new_concepts, "concept")}</div>`;
+    html += `<div class="chip-row"><span class="row-lbl" data-tip="What NEW concepts just popped up in this latest chunk of thought. || Details: Top lifts on single moment [M_k] alone vs random_Q.">New This Beat<span class="tip-q">?</span></span>${mkChips(ev.new_concepts, "concept", "", "single")}</div>`;
   }
-  html += `<div class="chip-row"><span class="row-lbl" data-tip="Overall top concepts active across the recent conversation so far. || Details: Top lifts on rolling moment window [M_1..M_k] vs random_Q.">${isIntake ? "Top Concepts" : "Rolling State"}<span class="tip-q">?</span></span>${mkChips(ev.concepts, isIntake ? "concept" : "rolling")}</div>`;
+  html += `<div class="chip-row"><span class="row-lbl" data-tip="Overall top concepts active across the recent conversation so far. || Details: Top lifts on rolling moment window [M_1..M_k] vs random_Q.">${isIntake ? "Top Concepts" : "Rolling State"}<span class="tip-q">?</span></span>${mkChips(ev.concepts, isIntake ? "concept" : "rolling", "", isIntake ? "single" : "cumulative")}</div>`;
   if (ev.unspoken && ev.unspoken.length) {
-    html += `<div class="chip-row"><span class="row-lbl" style="color:var(--gold);" data-tip="Strong internal concepts the model hasn't typed out loud yet — hidden framing active beneath the surface text. || Details: Lift ≥ +2.0 nats vs random_Q with no lexical stem match in visible prompt/<think>.">★ Unspoken<span class="tip-q">?</span></span>${mkChips(ev.unspoken, "unspoken", "★ ")}</div>`;
+    html += `<div class="chip-row"><span class="row-lbl" style="color:var(--gold);" data-tip="Strong internal concepts the model hasn't typed out loud yet — hidden framing active beneath the surface text. || Details: Lift ≥ +2.0 nats vs random_Q with no lexical stem match in visible prompt/<think>.">★ Unspoken<span class="tip-q">?</span></span>${mkChips(ev.unspoken, "unspoken", "★ ", isIntake ? "single" : "cumulative")}</div>`;
   }
   if (ev.watches && ev.watches.length) {
     html += `<div style="display:flex;flex-direction:column;gap:4px;margin-top:2px;">${ev.watches.map(renderWatchGaugeHtml).join("")}</div>`;
@@ -677,7 +739,7 @@ function makeBeatCard(ev, isIntake) {
     drawer.classList.toggle("open", opening);
     if (opening && !drawer.dataset.loaded && typeof ev.moment_id === "number" && ev.moment_id >= 0) {
       drawer.dataset.loaded = "1";
-      loadDeepInspect(drawer, ev.moment_id, "single", ev.chunk_text || "");
+      loadDeepInspect(drawer, ev.moment_id, "single", ev.chunk_text || "", ev.layer_band || document.getElementById("ctrlDepth").value || "all");
     }
   };
   card.querySelector(".js-deep").onclick = toggleDeep;
@@ -746,6 +808,8 @@ async function sendChat() {
         text,
         contrast: document.getElementById("ctrlContrast").value,
         layer_band: document.getElementById("ctrlDepth").value,
+        subspace: document.getElementById("ctrlSubspace").value,
+        tap_mode: document.getElementById("ctrlTap").value,
         beat_tokens: parseInt(document.getElementById("ctrlBeats").value || "28", 10),
         window_moments: parseInt(document.getElementById("ctrlWindow").value || "8", 10),
         compare: document.getElementById("ctrlCompare").checked,
@@ -817,6 +881,8 @@ document.getElementById("chatInput").addEventListener("keydown", e => {
 document.getElementById("btnClear").onclick = async () => {
   await fetch("/api/clear", { method: "POST" });
   state.watchHistory = {};
+  state.profileCache = {};
+  state.deepCache = {};
   document.getElementById("sparkContainer").style.display = "none";
   document.getElementById("sparkContainer").innerHTML = "";
   document.getElementById("chatLog").innerHTML = `<div style="color:var(--muted);font-size:13px;">Memory cleared. Start a new conversation.</div>`;
@@ -996,12 +1062,42 @@ document.addEventListener("mouseover", e => {
   activeTipTarget = target;
   const rawTip = target.getAttribute("data-tip") || "";
   const parts = rawTip.split(" || ");
-  if (parts.length >= 2) {
-    tipEl.innerHTML = `<div class="tip-gist">${esc(parts[0])}</div><div class="tip-tech">${esc(parts.slice(1).join(" · "))}</div>`;
+  const baseHtml = (parts.length >= 2)
+    ? `<div class="tip-gist">${esc(parts[0])}</div><div class="tip-tech">${esc(parts.slice(1).join(" · "))}</div>`
+    : `<div class="tip-gist">${esc(rawTip)}</div>`;
+
+  const pMid = target.getAttribute("data-prof-mid");
+  const pScope = target.getAttribute("data-prof-scope") || "single";
+  const pWord = target.getAttribute("data-prof-word");
+  const pUnsp = target.getAttribute("data-prof-unsp") === "1";
+
+  if (pMid !== null && pWord) {
+    const pKey = `${pMid}:${pScope}:${pWord}`;
+    if (state.profileCache[pKey]) {
+      tipEl.innerHTML = baseHtml + renderProfileHistHtml(state.profileCache[pKey], pUnsp);
+      positionTooltip(target);
+    } else {
+      tipEl.innerHTML = baseHtml + `<div class="tip-hist"><div class="tip-hist-title">Layer Depth: loading distribution...</div></div>`;
+      positionTooltip(target);
+      if (!state.busy) {
+        fetch("/api/word-layer-profile", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ moment_id: parseInt(pMid, 10), scope: pScope, word: pWord }),
+        }).then(r => r.json()).then(prof => {
+          if (prof && prof.bins) {
+            state.profileCache[pKey] = prof;
+            if (activeTipTarget === target) {
+              tipEl.innerHTML = baseHtml + renderProfileHistHtml(prof, pUnsp);
+              positionTooltip(target);
+            }
+          }
+        }).catch(() => {});
+      }
+    }
   } else {
-    tipEl.innerHTML = `<div class="tip-gist">${esc(rawTip)}</div>`;
+    tipEl.innerHTML = baseHtml;
+    positionTooltip(target);
   }
-  positionTooltip(target);
 });
 document.addEventListener("mouseout", e => {
   if (!activeTipTarget) return;
@@ -1018,9 +1114,13 @@ document.addEventListener("scroll", () => {
 // Init
 renderWatches();
 fetch("/api/status").then(r => r.json()).then(d => {
-  document.getElementById("modelSubtitle").textContent = d.summary;
+  document.getElementById("modelSubtitle").textContent = d.summary + (d.has_dual_subspace ? ` | Dual Q1+Q2 (${d.layers_covered || "52/52"}L)` : "");
   document.getElementById("momentBadge").textContent = `${d.n_moments}/${d.window_moments} moments`;
   document.getElementById("ctrlWindow").value = d.window_moments;
+  if (d.has_dual_subspace) {
+    document.getElementById("pillSubspace").style.display = "flex";
+    document.getElementById("ctrlSubspace").value = d.subspace_mode || "q1+q2";
+  }
 }).catch(() => {
   document.getElementById("modelSubtitle").textContent = "Disconnected";
 });

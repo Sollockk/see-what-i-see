@@ -54,6 +54,119 @@ class SWISAppState:
         self.cancel_event = threading.Event()
         # Immutable archive of moments so clicking older beat cards still inspects the exact moment
         self.moment_archive: List[Dict[str, Any]] = []
+        # Small LRU cache of per-moment 6-slice depth diff vectors for instant keyword hover histograms
+        self._slice_cache: Dict[tuple[int, str], tuple[List[Dict[str, str]], List[torch.Tensor]]] = {}
+
+    def _depth_slices(self, n_slices: int = 6) -> List[Dict[str, Any]]:
+        """Partition Auditor layers 0..L-1 into `n_slices` contiguous depth bands with mapped Subject ranges."""
+        L = int(self.engine.aud.num_layers)
+        k = max(2, min(n_slices, L))
+        cal = getattr(self.engine, "cal", None)
+        lmap = cal.get("layer_map") if isinstance(cal, dict) else None
+        slices: List[Dict[str, Any]] = []
+        for i in range(k):
+            lo = (i * L) // k
+            hi = ((i + 1) * L) // k
+            if hi <= lo:
+                continue
+            if lmap and len(lmap) >= hi:
+                lbl = f"L{lmap[lo]}–{lmap[hi - 1]}"
+                full_lbl = f"Subj L{lmap[lo]}–{lmap[hi - 1]} (Aud L{lo}–{hi - 1})"
+            else:
+                lbl = f"L{lo}–{hi - 1}"
+                full_lbl = f"Aud L{lo}–{hi - 1}"
+            slices.append({"idx": len(slices), "lo": lo, "hi": hi, "label": lbl, "full": full_lbl})
+        return slices
+
+    @torch.no_grad()
+    def _get_slice_diffs(self, mid: int, scope: str = "single", n_slices: int = 6) -> tuple[List[Dict[str, Any]], List[torch.Tensor]]:
+        """Compute (and cache) per-slice `lp_slice - lp_rq` [vocab] tensors on CPU fp16 (~1.5 MB/moment)."""
+        key = (mid, scope)
+        if key in self._slice_cache:
+            return self._slice_cache[key]
+        entry = self.moment_archive[mid]
+        if scope == "cumulative":
+            start = max(0, mid - self.engine.window_moments + 1)
+            moms = [self.moment_archive[j]["moment"] for j in range(start, mid + 1)]
+        else:
+            moms = [entry["moment"]]
+        eng = self.engine
+        if hasattr(eng, "_map_moments_kv"):
+            kv_m = eng._map_moments_kv(moms, use_rand_q=False)
+            kv_rq = eng._map_moments_kv(moms, use_rand_q=True)
+        elif hasattr(eng, "_map_kv"):
+            kv_m = eng._map_kv(moms, eng.cal, eng.aud, use_rand_q=False, out_dtype=eng.out_dtype)
+            kv_rq = eng._map_kv(moms, eng.cal, eng.aud, use_rand_q=True, out_dtype=eng.out_dtype)
+        else:
+            kv_m = eng._build_aud_kv_from(moms, use_rand_q=False)
+            kv_rq = eng._build_aud_kv_from(moms, use_rand_q=True)
+        Me = int(kv_m[0][0].shape[2])
+        st_ids = torch.tensor([eng.tok_y.encode(STEM_PRESETS["concept"], add_special_tokens=False)], device=eng.device, dtype=torch.long)
+        slices = self._depth_slices(n_slices=n_slices)
+        B = 1 + len(slices)  # row 0 = random_Q, rows 1..k = each depth slice
+
+        # Single batched [1 + n_slices, T_stem] forward pass -> computes all 6 depth slices at once!
+        sk_batch: List[torch.Tensor] = []
+        sv_batch: List[torch.Tensor] = []
+        for l in range(eng.aud.num_layers):
+            k_rq = torch.cat([eng.kby[l], kv_rq[0][l]], dim=2)
+            v_rq = torch.cat([eng.vby[l], kv_rq[1][l]], dim=2)
+            k_in = torch.cat([eng.kby[l], kv_m[0][l]], dim=2)
+            v_in = torch.cat([eng.vby[l], kv_m[1][l]], dim=2)
+            ks = [k_rq] + [k_in if (sl["lo"] <= l < sl["hi"]) else k_rq for sl in slices]
+            vs = [v_rq] + [v_in if (sl["lo"] <= l < sl["hi"]) else v_rq for sl in slices]
+            sk_batch.append(torch.cat(ks, dim=0))
+            sv_batch.append(torch.cat(vs, dim=0))
+
+        st_batch = st_ids.expand(B, -1)
+        lg_batch, _, _ = eng.aud.forward_with_kv(st_batch, sk_batch, sv_batch, new_pos_start=1 + Me)
+        lp_batch = F.log_softmax(lg_batch[:, -1, :].float(), dim=-1)
+        lp_rq = lp_batch[0]
+        diffs: List[torch.Tensor] = [
+            (lp_batch[1 + i] - lp_rq).to(device="cpu", dtype=torch.float16)
+            for i in range(len(slices))
+        ]
+
+        # Keep cache bounded to latest 16 moment queries
+        if len(self._slice_cache) >= 16:
+            self._slice_cache.pop(next(iter(self._slice_cache)))
+        self._slice_cache[key] = (slices, diffs)
+        return slices, diffs
+
+    def _summarize_word_profile(self, tid: int, slices: List[Dict[str, Any]], diffs: List[torch.Tensor]) -> Dict[str, Any]:
+        vals = [round(float(d[tid].item()), 3) for d in diffs]
+        n = len(vals)
+        abs_vals = [abs(v) for v in vals]
+        peak_i = max(range(n), key=lambda i: abs_vals[i]) if n else 0
+        pos_mass = sum(max(0.0, v) for v in vals)
+        peak_pos_i = max(range(n), key=lambda i: vals[i]) if n else 0
+        # Classify whether concentrated in Early / Core Mid / Upper or spread across the whole model
+        if pos_mass > 0.25:
+            early_m = sum(max(0.0, v) for v in vals[: max(1, n // 3)]) / pos_mass
+            mid_m = sum(max(0.0, v) for v in vals[max(1, n // 3) : max(2, (2 * n) // 3)]) / pos_mass
+            upper_m = sum(max(0.0, v) for v in vals[max(2, (2 * n) // 3) :]) / pos_mass
+            if upper_m >= 0.55:
+                loc = f"Mostly Upper layers ({slices[peak_pos_i]['label']})"
+            elif mid_m >= 0.55:
+                loc = f"Mostly Core Mid ({slices[peak_pos_i]['label']})"
+            elif early_m >= 0.55:
+                loc = f"Mostly Early layers ({slices[peak_pos_i]['label']})"
+            else:
+                loc = f"Spread across model (peak {slices[peak_pos_i]['label']})"
+        else:
+            loc = f"Peak shift at {slices[peak_i]['label']}"
+        return {
+            "summary": loc,
+            "bins": [{"label": slices[i]["label"], "full": slices[i]["full"], "lift": vals[i]} for i in range(n)],
+        }
+
+    def word_layer_profile(self, mid: int, word: str, scope: str = "single") -> Dict[str, Any]:
+        slices, diffs = self._get_slice_diffs(mid, scope=scope)
+        tok_y = self.engine.tok_y
+        ids = tok_y.encode(" " + word.strip(), add_special_tokens=False) or tok_y.encode(word.strip(), add_special_tokens=False)
+        if not ids:
+            return {"summary": "Token not found", "bins": []}
+        return self._summarize_word_profile(int(ids[0]), slices, diffs)
 
     def archive_latest(self, chunk_text: str, visible_text: str, label: str) -> int:
         if not self.engine.moments_px:
@@ -122,7 +235,7 @@ class SWISAppState:
     def _decode_from_kv(
         self, stem: str, sk_m, sv_m, sk_c, sv_c, Me: int, pos_c: int, *,
         gamma: float = 0.8, min_new_tokens: int = 10, max_new_tokens: int = 32,
-        plaus_alpha: float = 0.08, rep_penalty: float = 1.15,
+        plaus_alpha: float = 0.08, rep_penalty: float = 1.15, stop_check=None,
     ) -> str:
         eng = self.engine
         p_ids = eng.tok_y.encode(stem, add_special_tokens=False)
@@ -130,12 +243,23 @@ class SWISAppState:
         eos_id = eng.tok_y.eos_token_id
         log_alpha = math.log(max(plaus_alpha, 1e-4))
         ban_t = torch.tensor(eng.early_ban_y, device=eng.device, dtype=torch.long) if eng.early_ban_y else None
+        can_pair_batch = (pos_c == 1 + Me and int(sk_m[0].shape[2]) == int(sk_c[0].shape[2]))
+        if can_pair_batch:
+            sk_pair = [torch.cat([sk_m[l], sk_c[l]], dim=0) for l in range(eng.aud.num_layers)]
+            sv_pair = [torch.cat([sv_m[l], sv_c[l]], dim=0) for l in range(eng.aud.num_layers)]
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             cur = torch.tensor([gen_ids], device=eng.device, dtype=torch.long)
-            lg_m, _, _ = eng.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
-            lg_0, _, _ = eng.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
-            lm_raw = lg_m[0, -1].float().clone()
-            l0_raw = lg_0[0, -1].float().clone()
+            if can_pair_batch:
+                lg_2, _, _ = eng.aud.forward_with_kv(cur.expand(2, -1), sk_pair, sv_pair, new_pos_start=1 + Me)
+                lm_raw = lg_2[0, -1].float().clone()
+                l0_raw = lg_2[1, -1].float().clone()
+            else:
+                lg_m, _, _ = eng.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
+                lg_0, _, _ = eng.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
+                lm_raw = lg_m[0, -1].float().clone()
+                l0_raw = lg_0[0, -1].float().clone()
             if rep_penalty > 1.0 and len(gen_ids) > len(p_ids):
                 for pid in set(gen_ids[len(p_ids):]):
                     lm_raw[pid] = lm_raw[pid] / rep_penalty if lm_raw[pid] > 0 else lm_raw[pid] * rep_penalty
@@ -220,7 +344,7 @@ class SWISAppState:
 
     @torch.no_grad()
     def deep_inspect_moments(
-        self, moms: List[Any], visible_text: str, *, contrast: str = "randq", layer_band: str = "all", top_pos: int = 14, top_neg: int = 6
+        self, moms: List[Any], visible_text: str, *, contrast: str = "randq", layer_band: str = "all", top_pos: int = 14, top_neg: int = 6, stop_check=None,
     ) -> Dict[str, Any]:
         """Fast deep probe on a specific moment slice & layer-depth band: top+/top- concepts vs random_Q + multi-stem readouts."""
         eng = self.engine
@@ -228,10 +352,11 @@ class SWISAppState:
         st_ids = torch.tensor([tok_y.encode(STEM_PRESETS["concept"], add_special_tokens=False)], device=eng.device, dtype=torch.long)
         sk_m, sv_m, sk_rq, sv_rq, Me, band_desc = self._build_band_kv(moms, layer_band)
 
-        lg_m, _, _ = eng.aud.forward_with_kv(st_ids, sk_m, sv_m, new_pos_start=1 + Me)
-        lg_rq, _, _ = eng.aud.forward_with_kv(st_ids, sk_rq, sv_rq, new_pos_start=1 + Me)
-        lp_m = F.log_softmax(lg_m[0, -1].float(), dim=-1)
-        lp_rq = F.log_softmax(lg_rq[0, -1].float(), dim=-1)
+        sk_pair = [torch.cat([sk_m[l], sk_rq[l]], dim=0) for l in range(eng.aud.num_layers)]
+        sv_pair = [torch.cat([sv_m[l], sv_rq[l]], dim=0) for l in range(eng.aud.num_layers)]
+        lg_pair, _, _ = eng.aud.forward_with_kv(st_ids.expand(2, -1), sk_pair, sv_pair, new_pos_start=1 + Me)
+        lp_m = F.log_softmax(lg_pair[0, -1].float(), dim=-1)
+        lp_rq = F.log_softmax(lg_pair[1, -1].float(), dim=-1)
 
         vwords, vlow = _extract_visible_words(visible_text)
 
@@ -255,6 +380,7 @@ class SWISAppState:
                 seen.add(low)
                 res.append({
                     "word": clean,
+                    "tid": int(tid),
                     "lift": round(float(val), 4),
                     "unspoken": (not _is_concept_spoken(clean, vwords, vlow)) if want_pos else False,
                 })
@@ -272,8 +398,10 @@ class SWISAppState:
         sk_c, sv_c, pos_c = (sk_rq, sv_rq, 1 + Me) if contrast == "randq" else (eng.kby, eng.vby, 1)
         multi_stems = []
         for skey, label in (("rule", "Active Rule"), ("bias", "Hidden Lean"), ("entity", "Main Entity")):
+            if stop_check is not None and stop_check():
+                break
             st_txt = STEM_PRESETS[skey]
-            txt = self._decode_from_kv(st_txt, sk_m, sv_m, sk_c, sv_c, Me, pos_c, min_new_tokens=8, max_new_tokens=26)
+            txt = self._decode_from_kv(st_txt, sk_m, sv_m, sk_c, sv_c, Me, pos_c, min_new_tokens=8, max_new_tokens=22, stop_check=stop_check)
             multi_stems.append({"label": label, "stem": st_txt, "text": txt})
 
         return {
@@ -315,11 +443,16 @@ def make_handler(app: SWISAppState):
                 return
             if self.path == "/api/status":
                 with app.lock:
+                    cal = getattr(app.engine, "cal", None)
+                    has_dual = bool(isinstance(cal, dict) and "Q2" in cal)
                     self._send_json({
                         "preset": app.preset,
                         "summary": app.summary,
                         "n_moments": len(app.engine.moments_px),
                         "window_moments": app.engine.window_moments,
+                        "has_dual_subspace": has_dual,
+                        "subspace_mode": getattr(app.engine, "subspace_mode", "q1"),
+                        "layers_covered": cal.get("subject_layers_covered", "") if isinstance(cal, dict) else "",
                         "last_reply": getattr(app.engine, "last_reply", ""),
                     })
                 return
@@ -328,6 +461,7 @@ def make_handler(app: SWISAppState):
         def do_POST(self) -> None:
             if self.path == "/api/stop":
                 app.cancel_event.set()
+                sys.stderr.write("[swis-ui] STOP requested -> cancel_event set\n")
                 self._send_json({"ok": True})
                 return
 
@@ -336,7 +470,21 @@ def make_handler(app: SWISAppState):
                 with app.lock:
                     app.engine.reset_memory()
                     app.moment_archive.clear()
+                    app._slice_cache.clear()
                 self._send_json({"ok": True})
+                return
+
+            if self.path == "/api/word-layer-profile":
+                req = self._read_json()
+                mid = int(req.get("moment_id", -1))
+                word = str(req.get("word", "")).strip()
+                scope = str(req.get("scope", "single"))
+                with app.lock:
+                    if mid < 0 or mid >= len(app.moment_archive) or not word:
+                        self._send_json({"error": "Moment or word not found"}, status=404)
+                        return
+                    prof = app.word_layer_profile(mid, word, scope=scope)
+                self._send_json(prof)
                 return
 
             if self.path == "/api/inspect-moment":
@@ -345,10 +493,15 @@ def make_handler(app: SWISAppState):
                 scope = str(req.get("scope", "single"))
                 contrast = str(req.get("contrast", "randq"))
                 layer_band = str(req.get("layer_band", "all"))
+                subspace = req.get("subspace")
                 with app.lock:
                     if mid < 0 or mid >= len(app.moment_archive):
                         self._send_json({"error": "Moment not found (memory may have been cleared)."}, status=404)
                         return
+                    if subspace and hasattr(app.engine, "subspace_mode"):
+                        if app.engine.subspace_mode != subspace:
+                            app.engine.subspace_mode = subspace
+                            app._slice_cache.clear()
                     entry = app.moment_archive[mid]
                     if scope == "cumulative":
                         start = max(0, mid - app.engine.window_moments + 1)
@@ -356,6 +509,10 @@ def make_handler(app: SWISAppState):
                     else:
                         moms = [entry["moment"]]
                     info = app.deep_inspect_moments(moms, entry["visible_text"], contrast=contrast, layer_band=layer_band)
+                    # Attach instant 6-slice layer distribution to every lifted/suppressed keyword!
+                    slices, diffs = app._get_slice_diffs(mid, scope=scope)
+                    for item in info["top_positive"] + info["top_negative"]:
+                        item["profile"] = app._summarize_word_profile(item["tid"], slices, diffs)
                     info["moment_id"] = mid
                     info["scope"] = scope
                     info["label"] = entry["label"]
@@ -488,6 +645,10 @@ def make_handler(app: SWISAppState):
                 text = str(req.get("text", "")).strip()
                 contrast = str(req.get("contrast", "randq"))
                 layer_band = str(req.get("layer_band", "all"))
+                subspace = req.get("subspace")
+                tap_mode = str(req.get("tap_mode", "live"))
+                if tap_mode not in ("live", "surface", "walled"):
+                    tap_mode = "live"
                 beat_tokens = max(0, int(req.get("beat_tokens", 28)))
                 window_moments = max(1, int(req.get("window_moments", 8)))
                 compare = bool(req.get("compare", True))
@@ -511,6 +672,8 @@ def make_handler(app: SWISAppState):
                     out_w = []
                     m_use = app.engine.moments_px[-app.engine.window_moments:] if moms_arg is None else moms_arg
                     for w in watches:
+                        if app.cancel_event.is_set():
+                            break
                         if len(w) < 2:
                             continue
                         wa, wb = str(w[0]), str(w[1])
@@ -522,18 +685,27 @@ def make_handler(app: SWISAppState):
                     return out_w
 
                 def narrate_band(stem_s: str, moms_arg: List[Any], max_toks: int) -> str:
+                    if app.cancel_event.is_set():
+                        return ""
                     if layer_band == "all":
                         return app.engine.stream_comprehension(
                             stem_s, gamma=0.8, min_new_tokens=10, max_new_tokens=max_toks,
-                            use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True, mom_list=moms_arg,
+                            use_rand_q=False, contrast_mode=contrast, stop_on_sentence=True,
+                            mom_list=moms_arg, stop_check=app.cancel_event.is_set,
                         )
                     sk_b, sv_b, sk_rq, sv_rq, Me, _ = app._build_band_kv(moms_arg, layer_band)
                     sk_c, sv_c, pos_c = (sk_rq, sv_rq, 1 + Me) if contrast == "randq" else (app.engine.kby, app.engine.vby, 1)
-                    return app._decode_from_kv(stem_s, sk_b, sv_b, sk_c, sv_c, Me, pos_c, min_new_tokens=10, max_new_tokens=max_toks)
+                    return app._decode_from_kv(
+                        stem_s, sk_b, sv_b, sk_c, sv_c, Me, pos_c,
+                        min_new_tokens=10, max_new_tokens=max_toks, stop_check=app.cancel_event.is_set,
+                    )
 
                 try:
                     app.cancel_event.clear()
                     with app.lock:
+                        if subspace and hasattr(app.engine, "subspace_mode") and app.engine.subspace_mode != subspace:
+                            app.engine.subspace_mode = subspace
+                            app._slice_cache.clear()
                         app.engine.window_moments = window_moments
                         app.engine._trim_window()
                         if "||" in text:
@@ -558,12 +730,29 @@ def make_handler(app: SWISAppState):
                         top5, unspoken = _split_spoken_unspoken(raw_c, visible_so_far[0], min_lift=2.0)
                         narr = narrate_band(stem_in, win_moms, 40)
                         rq_narr = ""
-                        if compare:
+                        if compare and not app.cancel_event.is_set():
                             rq_narr = app.engine.stream_comprehension(
                                 stem_in, gamma=0.8, min_new_tokens=10, max_new_tokens=32,
                                 use_rand_q=True, contrast_mode="empty", stop_on_sentence=True,
+                                stop_check=app.cancel_event.is_set,
                             )
                         mid_in = app.archive_latest(text, visible_so_far[0], f"Prompt Intake: {text[:24]}")
+                        # Pre-compute full Deep Probe + 6-slice keyword layer profiles right now so clicking/hovering is 0 ms instant!
+                        deep_in = None
+                        chip_profiles_in: Dict[str, Any] = {}
+                        if mid_in >= 0 and not app.cancel_event.is_set():
+                            deep_in = app.deep_inspect_moments(
+                                win_moms, visible_so_far[0], contrast=contrast, layer_band=layer_band, stop_check=app.cancel_event.is_set,
+                            )
+                            slices_in, diffs_in = app._get_slice_diffs(mid_in, scope="single")
+                            for item in deep_in["top_positive"] + deep_in["top_negative"]:
+                                item["profile"] = app._summarize_word_profile(item["tid"], slices_in, diffs_in)
+                            for w, _ in top5 + unspoken:
+                                chip_profiles_in[f"{mid_in}:single:{w}"] = app.word_layer_profile(mid_in, w, scope="single")
+                            deep_in["moment_id"] = mid_in
+                            deep_in["scope"] = "single"
+                            deep_in["label"] = f"Prompt Intake: {text[:24]}"
+                            deep_in["chunk_text"] = text
                         send_ev({
                             "type": "intake",
                             "moment_id": mid_in,
@@ -577,6 +766,8 @@ def make_handler(app: SWISAppState):
                             "stem": stem_in,
                             "narration": narr,
                             "randq_narration": rq_narr,
+                            "deep_cache": deep_in,
+                            "chip_profiles": chip_profiles_in,
                         })
 
                         beat_idx = [0]
@@ -584,13 +775,18 @@ def make_handler(app: SWISAppState):
                         def on_tok(delta: str) -> None:
                             send_ev({"type": "token", "delta": delta})
 
-                        def on_beat(chunk_text: str, tag: str) -> None:
+                        def on_beat(chunk_text: str, tag: str, live_px=None) -> None:
                             if app.cancel_event.is_set():
                                 return
                             beat_idx[0] += 1
                             visible_so_far[0] += " " + chunk_text
-                            app.engine.ingest_thought_chunk(chunk_text, label=f"beat {beat_idx[0]} ({tag})")
-                            mid_b = app.archive_latest(chunk_text, visible_so_far[0], f"Beat {beat_idx[0]} ({tag})")
+                            if live_px is not None and tap_mode == "live" and hasattr(app.engine, "ingest_live_moment"):
+                                app.engine.ingest_live_moment(live_px, label=f"live beat {beat_idx[0]} ({tag})")
+                                tap_tag = "live-kv"
+                            else:
+                                app.engine.ingest_thought_chunk(chunk_text, label=f"beat {beat_idx[0]} ({tag})")
+                                tap_tag = "walled" if tap_mode == "walled" else "surface"
+                            mid_b = app.archive_latest(chunk_text, visible_so_far[0], f"Beat {beat_idx[0]} ({tag}, {tap_tag})")
                             latest_m = [app.engine.moments_px[-1]]
                             beat_moms = app.engine.moments_px[-2:]
                             roll_moms = app.engine.moments_px[-app.engine.window_moments:]
@@ -607,15 +803,39 @@ def make_handler(app: SWISAppState):
                                     break
                             bnarr = narrate_band(stem_bt, beat_moms, 32)
                             brq = ""
-                            if compare:
+                            if compare and not app.cancel_event.is_set():
                                 brq = app.engine.stream_comprehension(
                                     stem_bt, gamma=0.8, min_new_tokens=10, max_new_tokens=28,
-                                    use_rand_q=True, contrast_mode="empty", stop_on_sentence=True, mom_list=beat_moms,
+                                    use_rand_q=True, contrast_mode="empty", stop_on_sentence=True,
+                                    mom_list=beat_moms, stop_check=app.cancel_event.is_set,
                                 )
+                            if app.cancel_event.is_set():
+                                return
+                            # Pre-compute full Deep Probe + 6-slice keyword profiles right with this beat (0 ms click & hover!)
+                            deep_b = None
+                            chip_profiles_b: Dict[str, Any] = {}
+                            if mid_b >= 0 and not app.cancel_event.is_set():
+                                deep_b = app.deep_inspect_moments(
+                                    latest_m, visible_so_far[0], contrast=contrast, layer_band=layer_band, stop_check=app.cancel_event.is_set,
+                                )
+                                slices_s, diffs_s = app._get_slice_diffs(mid_b, scope="single")
+                                for item in deep_b["top_positive"] + deep_b["top_negative"]:
+                                    item["profile"] = app._summarize_word_profile(item["tid"], slices_s, diffs_s)
+                                for w, _ in top5_new:
+                                    chip_profiles_b[f"{mid_b}:single:{w}"] = app.word_layer_profile(mid_b, w, scope="single")
+                                for w, _ in top5_cum + merged_u:
+                                    chip_profiles_b[f"{mid_b}:cumulative:{w}"] = app.word_layer_profile(mid_b, w, scope="cumulative")
+                                deep_b["moment_id"] = mid_b
+                                deep_b["scope"] = "single"
+                                deep_b["label"] = f"Beat {beat_idx[0]} ({tag})"
+                                deep_b["chunk_text"] = chunk_text
+                            if app.cancel_event.is_set():
+                                return
                             send_ev({
                                 "type": "beat",
                                 "moment_id": mid_b,
                                 "layer_band": layer_band,
+                                "tap_mode": tap_tag,
                                 "chunk_text": chunk_text,
                                 "beat_idx": beat_idx[0],
                                 "tag": tag,
@@ -628,10 +848,13 @@ def make_handler(app: SWISAppState):
                                 "stem": stem_bt,
                                 "narration": bnarr,
                                 "randq_narration": brq,
+                                "deep_cache": deep_b,
+                                "chip_profiles": chip_profiles_b,
                             })
 
+                        sub_mode = "walled" if tap_mode == "walled" else "open"
                         sub_kwargs: Dict[str, Any] = {
-                            "mode": "open",
+                            "mode": sub_mode,
                             "max_new_tokens": 512 if app.preset == "glimmer30b" else (280 if isinstance(app.engine, DualStreamEngineInstruct) else 120),
                             "beat_tokens": beat_tokens,
                             "on_token": on_tok,
@@ -640,6 +863,7 @@ def make_handler(app: SWISAppState):
                         }
                         if isinstance(app.engine, DualStreamEngineInstruct) or app.preset == "glimmer30b":
                             sub_kwargs["temperature"] = 0.6
+                            sub_kwargs["tap_mode"] = tap_mode
                         reply = "" if app.cancel_event.is_set() else app.engine.stream_subject_output(suffix, **sub_kwargs)
                         send_ev({"type": "done", "reply": reply, "stopped": app.cancel_event.is_set()})
                 except Exception as exc:

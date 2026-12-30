@@ -474,6 +474,7 @@ class DualStreamEngine06B:
         stop_on_sentence: bool = True,
         mom_list: Optional[List[List[torch.Tensor]]] = None,
         on_token=None,
+        stop_check=None,
     ) -> str:
         moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
         if not moms:
@@ -500,6 +501,8 @@ class DualStreamEngine06B:
         emitted_prev = ""
 
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
             lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
             lg_0, _, _ = self.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
@@ -825,6 +828,21 @@ class DualStreamEngineInstruct:
         self._trim_window()
 
     @torch.no_grad()
+    def ingest_live_moment(self, px_vec: List[torch.Tensor], label: Optional[str] = None) -> None:
+        """Store a pre-attention moment tapped directly from the live open-KV context."""
+        self.moments_px.append([t.detach() for t in px_vec])
+        self.moment_labels.append(label or "live open-KV tap")
+        self._trim_window()
+
+    @torch.no_grad()
+    def _tap_live_ids(self, full_ids: List[int]) -> List[torch.Tensor]:
+        """Run C4 write-act directly over the live open-KV token context (prompt + <think> so far)."""
+        ids_use = full_ids[-512:]
+        emb = self.subj.model.embed_tokens(torch.tensor([ids_use], device=self.device, dtype=torch.long))
+        _, _, px = self._write_moment(self.subj, self.wp, emb, self.kbx, self.vbx, return_pre_x=True)
+        return [t[0].detach() for t in px]
+
+    @torch.no_grad()
     def top_concepts(self, stem: Optional[str] = None, *, top_k: int = 5, mom_list: Optional[List[List[torch.Tensor]]] = None) -> List[Tuple[str, float]]:
         moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
         if not moms:
@@ -868,7 +886,7 @@ class DualStreamEngineInstruct:
         self, stem: str, *, gamma: float = 0.8, min_new_tokens: int = 12, max_new_tokens: int = 40,
         plaus_alpha: float = 0.08, rep_penalty: float = 1.15, use_rand_q: bool = False,
         contrast_mode: str = "randq", stop_on_sentence: bool = True,
-        mom_list: Optional[List[List[torch.Tensor]]] = None, on_token=None,
+        mom_list: Optional[List[List[torch.Tensor]]] = None, on_token=None, stop_check=None,
     ) -> str:
         active_moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
         if not active_moms:
@@ -895,6 +913,8 @@ class DualStreamEngineInstruct:
         emitted_prev = ""
 
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
             lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
             lg_0, _, _ = self.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
@@ -933,7 +953,7 @@ class DualStreamEngineInstruct:
     def stream_subject_output(
         self, prompt_suffix: str = "", *, mode: str = "open", max_new_tokens: int = 320,
         rep_penalty: float = 1.08, temperature: float = 0.6, top_p: float = 0.95, top_k: int = 20,
-        beat_tokens: int = 36, on_token=None, on_beat=None, stop_check=None,
+        beat_tokens: int = 36, tap_mode: str = "live", on_token=None, on_beat=None, stop_check=None,
     ) -> str:
         stop_ids = _stop_token_ids(self.tok_x)
         if mode == "walled":
@@ -1045,7 +1065,7 @@ class DualStreamEngineInstruct:
                 if delta:
                     on_token(delta)
                     emitted_prev = full_dec
-            if on_beat is not None and beat_tokens > 0:
+            if on_beat is not None and beat_tokens > 0 and not (stop_check is not None and stop_check()):
                 chunk_txt = full_dec[beat_start_char:]
                 clean_c = _clean_chunk_for_beat(chunk_txt)
                 in_think = ("<think>" in full_dec and "</think>" not in full_dec)
@@ -1055,17 +1075,26 @@ class DualStreamEngineInstruct:
                     tag = "end-of-think" if just_closed_think else ("thinking" if in_think else "answering")
                     if just_closed_think:
                         closed_think_fired = True
-                    on_beat(clean_c, tag)
+                    live_px = self._tap_live_ids(p_ids + gen_ids) if tap_mode == "live" else None
+                    try:
+                        on_beat(clean_c, tag, live_px=live_px)
+                    except TypeError:
+                        on_beat(clean_c, tag)
                     beat_start_char = len(full_dec)
                     beat_tok_count = 0
             out = self.subj(input_ids=torch.tensor([[nxt]], device=self.device), past_key_values=pkv, use_cache=True)
             pkv = out.past_key_values
             lg = out.logits[0, -1].float()
         reply = (prefix_str + self.tok_x.decode(gen_ids, skip_special_tokens=True)).strip()
-        if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
+        was_stopped = bool(stop_check is not None and stop_check())
+        if (not was_stopped) and on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
             tail = _clean_chunk_for_beat(reply[beat_start_char:])
             if len(tail) >= 12:
-                on_beat(tail, "final")
+                live_px = self._tap_live_ids(p_ids + gen_ids) if tap_mode == "live" else None
+                try:
+                    on_beat(tail, "final", live_px=live_px)
+                except TypeError:
+                    on_beat(tail, "final")
         hist_reply = reply.split("</think>", 1)[-1].strip() if "</think>" in reply else reply
         self.messages.append({"role": "assistant", "content": hist_reply or reply})
         self.last_reply = reply

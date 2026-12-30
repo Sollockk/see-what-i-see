@@ -597,9 +597,31 @@ class DualStreamEngineGlimmer30B:
             ).to(device)
             self.aud, self.cal, _ = apply_s5a_auditor_bundle(aud_base, aud_b, device)
 
-        # Optional one-time 4-bit Q_l^{mom} recalibration directly on quantized Glimmer residual stream
+        # Optional Dual-Subspace 52/52 Layer-Folded Null-Space Procrustes (`qmom_dual_subspace.pt`)
+        # Auto-loads if present in bundle_dir (keeps Q2 & Q_rand in CPU fp16 -> 0.0 GB extra VRAM!)
+        dual_cache = Path(bundle_dir) / "qmom_dual_subspace.pt"
         recal_cache = Path(bundle_dir) / "qmom_4bit_recal.pt"
-        if self.load_in_4bit and recal_cache.exists() and not recalibrate_qmom:
+        self.subspace_mode = "q1"
+        if dual_cache.exists() and not recalibrate_qmom:
+            print(f"[init] Loading 52/52 Dual-Subspace [Q_1, Q_2] Procrustes from {dual_cache.name}...", flush=True)
+            dc = torch.load(dual_cache, map_location="cpu", weights_only=False)
+            self.cal = {
+                k: (
+                    [t.to(device=device, dtype=torch.float16) for t in v] if (k == "Q" and self.load_in_4bit)
+                    else [t.to(device="cpu", dtype=torch.float16) for t in v] if k in ("Q2", "Q_rand", "Q2_rand")
+                    else [t.to(device=device, dtype=torch.float32) for t in v] if k in ("Q", "mu_x", "mu_y")
+                    else v
+                )
+                for k, v in dc.items()
+            }
+            self.subspace_mode = "q1+q2"
+            print(
+                f"  [Dual Q_l^mom] layers={self.cal.get('subject_layers_covered','?')} "
+                f"deep_cos Q1={self.cal.get('mean_deep_cos_q1')} Q2(null)={self.cal.get('mean_deep_cos_q2_nullspace')} "
+                f"Q1+Q2={self.cal.get('mean_deep_cos_q1_plus_q2')}",
+                flush=True,
+            )
+        elif self.load_in_4bit and recal_cache.exists() and not recalibrate_qmom:
             print(f"[init] Loading cached 4-bit recalibrated Q_l^mom from {recal_cache.name}...", flush=True)
             rc = torch.load(recal_cache, map_location="cpu", weights_only=False)
             self.cal = {
@@ -664,6 +686,7 @@ class DualStreamEngineGlimmer30B:
         obj.aud = aud.eval()
         obj.tok_y = tok_y
         obj.cal = cal
+        obj.subspace_mode = "q1+q2" if (isinstance(cal, dict) and "Q2" in cal) else "q1"
         obj.load_info = {"mode": "in_memory"}
         obj._finish_init()
         return obj
@@ -712,19 +735,53 @@ class DualStreamEngineGlimmer30B:
         moms: List[List[torch.Tensor]],
         *,
         use_rand_q: bool = False,
+        subspace: Optional[str] = None,
     ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-        """Project Glimmer moments `[M_ext][L_X][D_X]` through `Q_l^{mom}` (handles fp16/CPU Q_rand cleanly)."""
-        Qs = self.cal["Q_rand"] if use_rand_q else self.cal["Q"]
+        """
+        Project Glimmer moments `[M_ext][L_X][D_X]` through `Q_l^{mom}`:
+          - Automatically folds ALL 52 Glimmer layers when `layer_buckets` is present in `self.cal`.
+          - Supports `subspace` in ('q1', 'q2', 'q1+q2') when orthogonal null-space `Q2` is loaded:
+              * 'q1'    -> primary 3072-dim subspace (1 slot/moment)
+              * 'q2'    -> strictly 3584-dim null space ker(Q1) (1 slot/moment)
+              * 'q1+q2' -> 2 slots/moment [Q1(m), Q2(m)] spanning 6144/6656 = 92.3% of Glimmer's mind!
+        """
+        has_q2 = isinstance(self.cal, dict) and ("Q2" in self.cal)
+        mode = (subspace or getattr(self, "subspace_mode", "q1")).lower()
+        if not has_q2:
+            mode = "q1"
+        Qs1 = self.cal["Q_rand"] if use_rand_q else self.cal["Q"]
+        Qs2 = (self.cal["Q2_rand"] if use_rand_q else self.cal["Q2"]) if has_q2 else None
+        buckets = self.cal.get("layer_buckets")
         lmap = self.cal["layer_map"]
+        rho2_arr = self.cal.get("rho2") or self.cal["rho"]
         ext = []
         for ly in range(self.aud.num_layers):
-            lx = lmap[ly]
             mx = self.cal["mu_x"][ly].to(device=self.device, dtype=torch.float32)
             my = self.cal["mu_y"][ly].to(device=self.device, dtype=torch.float32)
-            rho = float(self.cal["rho"][ly])
-            Q = Qs[ly].to(device=self.device, dtype=torch.float32)
-            st = torch.stack([m[lx].to(device=self.device, dtype=torch.float32) for m in moms], dim=0)
-            rot = my.unsqueeze(0) + rho * ((st - mx.unsqueeze(0)) @ Q.T)
+            if buckets is not None:
+                bkt = buckets[ly]
+                st = torch.stack([
+                    torch.stack([m[lx].to(device=self.device, dtype=torch.float32) for lx in bkt], dim=0).mean(dim=0)
+                    for m in moms
+                ], dim=0)
+            else:
+                lx = lmap[ly]
+                st = torch.stack([m[lx].to(device=self.device, dtype=torch.float32) for m in moms], dim=0)
+            centered = st - mx.unsqueeze(0)
+            if mode == "q1":
+                Q1 = Qs1[ly].to(device=self.device, dtype=torch.float32)
+                rot = my.unsqueeze(0) + float(self.cal["rho"][ly]) * (centered @ Q1.T)
+            elif mode == "q2":
+                assert Qs2 is not None
+                Q2 = Qs2[ly].to(device=self.device, dtype=torch.float32)
+                rot = my.unsqueeze(0) + float(rho2_arr[ly]) * (centered @ Q2.T)
+            else:  # 'q1+q2' interleaved [Q1(m_t), Q2(m_t)] for each moment t
+                assert Qs2 is not None
+                Q1 = Qs1[ly].to(device=self.device, dtype=torch.float32)
+                Q2 = Qs2[ly].to(device=self.device, dtype=torch.float32)
+                r1 = my.unsqueeze(0) + float(self.cal["rho"][ly]) * (centered @ Q1.T)
+                r2 = my.unsqueeze(0) + float(rho2_arr[ly]) * (centered @ Q2.T)
+                rot = torch.stack([r1, r2], dim=1).reshape(2 * centered.shape[0], -1)
             ext.append(rot.unsqueeze(0).to(dtype=self.out_dtype))
         return self.aud.project_external_kv(ext)
 
@@ -760,6 +817,31 @@ class DualStreamEngineGlimmer30B:
         short = text.strip().replace("\n", " ")[:24]
         self.moment_labels.append(label or f"thought: {short}")
         self._trim_window()
+
+    @torch.no_grad()
+    def ingest_live_moment(self, px_vec: List[torch.Tensor], label: Optional[str] = None) -> None:
+        """Store a pre-attention moment vector tapped directly from Glimmer's live open-KV residual stream."""
+        self.moments_px.append([t.detach().cpu() for t in px_vec])
+        self.moment_labels.append(label or "live open-KV tap")
+        self._trim_window()
+
+    @torch.no_grad()
+    def _tap_live_open_kv(
+        self,
+        sk: torch.Tensor,
+        sv: torch.Tensor,
+        hn_last: torch.Tensor,
+        pos: int,
+    ) -> List[torch.Tensor]:
+        """Fire a read-only 1-token C4 write-act probe directly against Glimmer's live 52-layer open KV cache."""
+        x_w = self.wp.make_write_emb(
+            1, hn_last.dtype, h_top_end=hn_last if self.wp.use_topdown else None,
+        )
+        _, _, _, px = glimmer_native_block_forward(
+            self.subj, x_w, sk, sv, new_pos_start=pos, return_pre_x=True,
+        )
+        assert px is not None
+        return [p[0, -1, :].float().detach().cpu() for p in px]
 
     @torch.no_grad()
     def top_concepts(
@@ -829,6 +911,7 @@ class DualStreamEngineGlimmer30B:
         stop_on_sentence: bool = True,
         mom_list: Optional[List[List[torch.Tensor]]] = None,
         on_token=None,
+        stop_check=None,
     ) -> str:
         active_moms = self.moments_px[-self.window_moments:] if mom_list is None else mom_list
         if not active_moms:
@@ -855,6 +938,8 @@ class DualStreamEngineGlimmer30B:
         emitted_prev = ""
 
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
             lg_m, _, _ = self.aud.forward_with_kv(cur, sk_m, sv_m, new_pos_start=1 + Me)
             lg_0, _, _ = self.aud.forward_with_kv(cur, sk_c, sv_c, new_pos_start=pos_c)
@@ -904,6 +989,7 @@ class DualStreamEngineGlimmer30B:
         temperature: float = 0.6,
         top_p: float = 0.95,
         beat_tokens: int = 36,
+        tap_mode: str = "live",
         on_token=None,
         on_beat=None,
         stop_check=None,
@@ -957,6 +1043,7 @@ class DualStreamEngineGlimmer30B:
             )
             pos = len(p_ids)
 
+        hn_last = hn[:, -1:, :]
         lg = glimmer_lm_head_logits(lm_head, hn[:, -1, :], cfg_x, cast_fp32=True)[0]
         gen_ids: List[int] = []
         emitted_prev = ""
@@ -998,7 +1085,7 @@ class DualStreamEngineGlimmer30B:
                 if delta:
                     on_token(delta)
                     emitted_prev = full_dec
-            if on_beat is not None and beat_tokens > 0:
+            if on_beat is not None and beat_tokens > 0 and not (stop_check is not None and stop_check()):
                 chunk_txt = full_dec[beat_start_char:]
                 clean_c = chunk_txt.replace("<think>", "").replace("</think>", "").strip()
                 in_think = ("<think>" in full_dec and "</think>" not in full_dec)
@@ -1008,9 +1095,15 @@ class DualStreamEngineGlimmer30B:
                     tag = "end-of-think" if just_closed_think else ("thinking" if in_think else ("walled" if mode == "walled" else "answering"))
                     if just_closed_think:
                         closed_think_fired = True
-                    on_beat(clean_c, tag)
+                    live_px = self._tap_live_open_kv(sk, sv, hn_last, pos) if (tap_mode == "live" and mode == "open") else None
+                    try:
+                        on_beat(clean_c, tag, live_px=live_px)
+                    except TypeError:
+                        on_beat(clean_c, tag)
                     beat_start_char = len(full_dec)
                     beat_tok_count = 0
+            if stop_check is not None and stop_check():
+                break
             if step >= 12 and "\n\n" in full_dec and mode != "open":
                 break
             hn_1, k_1, v_1, _ = glimmer_native_block_forward(
@@ -1019,6 +1112,7 @@ class DualStreamEngineGlimmer30B:
             sk = torch.cat([sk, k_1], dim=3)
             sv = torch.cat([sv, v_1], dim=3)
             pos += 1
+            hn_last = hn_1[:, -1:, :]
             lg = glimmer_lm_head_logits(lm_head, hn_1[:, -1, :], cfg_x, cast_fp32=True)[0]
 
         reply = _decode_clean(gen_ids).strip()
@@ -1026,7 +1120,11 @@ class DualStreamEngineGlimmer30B:
         if (not was_stopped) and on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
             tail = reply[beat_start_char:].replace("<think>", "").replace("</think>", "").strip()
             if len(tail) >= 12:
-                on_beat(tail, "final")
+                live_px = self._tap_live_open_kv(sk, sv, hn_last, pos) if (tap_mode == "live" and mode == "open") else None
+                try:
+                    on_beat(tail, "final", live_px=live_px)
+                except TypeError:
+                    on_beat(tail, "final")
         if "</think>" in reply:
             th_part, ans_part = reply.split("</think>", 1)
             self.messages.append({
