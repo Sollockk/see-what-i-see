@@ -123,12 +123,12 @@ def _format_glimmer_channels(raw_special: str) -> str:
     Convert Muse Glimmer 1.5 channel markup into clean `<think>...</think>` + final answer text.
     Glimmer emits after `<|start|>assistant`:
       ` to=self<|message|>...reasoning...<|eom|><|start|>assistant to=user<|message|>...answer...<|eot|>`
-    While a channel header (` to=self`, `<|start|>assistant to=user`, etc.) is still mid-token before
-    `<|message|>`, hold it back so raw control strings never leak into the UI.
+    Holds back any incomplete header (`" "`, `" to"`, `" to=self"`, `"<|start|>assistant to=user"`, etc.)
+    until `<|message|>` arrives so streaming `delta = full_dec[len(emitted_prev):]` is strictly monotonic
+    and never corrupts `<think>\n`.
     """
     if not raw_special:
         return ""
-    # Strip trailing stop tokens
     for st in ("<|eot|>", "<|end_of_text|>"):
         raw_special = raw_special.replace(st, "")
 
@@ -137,16 +137,24 @@ def _format_glimmer_channels(raw_special: str) -> str:
     i = 0
     n = len(raw_special)
 
-    # Leading header right after `<|start|>assistant` (e.g. ` to=self<|message|>` or ` to=user<|message|>`)
-    if raw_special.lstrip().startswith("to="):
-        m_idx = raw_special.find("<|message|>")
-        if m_idx < 0:
-            return ""  # Wait for <|message|> before emitting header
-        hdr = raw_special[:m_idx].strip()
+    # Right after `<|start|>assistant`, Glimmer ALWAYS emits a short recipient header ending in `<|message|>`
+    # (e.g. ` to=self<|message|>` or ` to=user<|message|>`). Hold back until `<|message|>` arrives!
+    m_first = raw_special.find("<|message|>")
+    if m_first < 0:
+        if len(raw_special) < 40 and (
+            raw_special.strip() == ""
+            or "to=".startswith(raw_special.lstrip()[:3])
+            or raw_special.lstrip().startswith(("to=", "<|"))
+        ):
+            return ""
+    elif m_first < 40:
+        hdr = raw_special[:m_first].strip()
         if "to=self" in hdr:
             out.append("<think>\n")
             in_think = True
-        i = m_idx + len("<|message|>")
+        i = m_first + len("<|message|>")
+
+    _SPECIAL_TAGS = ("<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|end_of_text|>")
 
     while i < n:
         if raw_special.startswith("<|eom|>", i):
@@ -171,8 +179,9 @@ def _format_glimmer_channels(raw_special: str) -> str:
         if raw_special.startswith("<|message|>", i):
             i += len("<|message|>")
             continue
-        # Stop before a partial `<|` tag at the very end of the stream so we never flash `<|eo`
-        if raw_special[i] == "<" and (n - i) < 12 and "<|"[: max(1, min(2, n - i))] == raw_special[i : i + min(2, n - i)]:
+        # Hold back only an exact prefix of a known special tag at the tail of the buffer
+        tail = raw_special[i:]
+        if tail[0] == "<" and len(tail) < 16 and any(tag.startswith(tail) for tag in _SPECIAL_TAGS):
             break
         out.append(raw_special[i])
         i += 1
@@ -1114,10 +1123,16 @@ def _run_chat_engine_selftest() -> Dict[str, Any]:
     q4_err = float((actual.float() - expected.float()).abs().max().item())
     assert q4_err == 0.0, f"fractional_q4 unpacker mismatch: {q4_err}"
 
-    # Verify Glimmer channel parser translates to=self / to=user cleanly into <think>...</think>
-    ch_parsed = _format_glimmer_channels(" to=self<|message|>Plan answer.<|eom|><|start|>assistant to=user<|message|>Hello human.<|eot|>")
-    assert ch_parsed == "<think>\nPlan answer.\n</think>\n\nHello human.", f"channel parse failed: {ch_parsed!r}"
-    assert _format_glimmer_channels(" to=sel") == "", "partial header leaked"
+    # Verify Glimmer channel parser incrementally token-by-token (monotonic streaming!)
+    pieces = [" to", "=self", "<|message|>", "Plan answer.", "<|eom|>", "<|start|>", "assistant", " to", "=user", "<|message|>", "Hello human.", "<|eot|>"]
+    acc, prev, streamed = "", "", ""
+    for pc in pieces:
+        acc += pc
+        cur = _format_glimmer_channels(acc)
+        assert cur.startswith(prev), f"non-monotonic stream: {prev!r} -> {cur!r}"
+        streamed += cur[len(prev):]
+        prev = cur
+    assert streamed == "<think>\nPlan answer.\n</think>\n\nHello human.", f"stream parse failed: {streamed!r}"
 
     return {
         "status": "PASS",
