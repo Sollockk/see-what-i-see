@@ -51,6 +51,7 @@ class SWISAppState:
         self.summary = summary
         self.preset = preset
         self.lock = threading.Lock()
+        self.cancel_event = threading.Event()
         # Immutable archive of moments so clicking older beat cards still inspects the exact moment
         self.moment_archive: List[Dict[str, Any]] = []
 
@@ -190,7 +191,13 @@ def make_handler(app: SWISAppState):
             self._send_json({"error": "Not found"}, status=404)
 
         def do_POST(self) -> None:
+            if self.path == "/api/stop":
+                app.cancel_event.set()
+                self._send_json({"ok": True})
+                return
+
             if self.path == "/api/clear":
+                app.cancel_event.set()
                 with app.lock:
                     app.engine.reset_memory()
                     app.moment_archive.clear()
@@ -356,8 +363,11 @@ def make_handler(app: SWISAppState):
                 self.close_connection = True
 
                 def send_ev(obj: Dict[str, Any]) -> None:
-                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
+                    try:
+                        self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        app.cancel_event.set()
 
                 def eval_watches(moms_arg=None) -> List[Dict[str, Any]]:
                     out_w = []
@@ -373,6 +383,7 @@ def make_handler(app: SWISAppState):
                     return out_w
 
                 try:
+                    app.cancel_event.clear()
                     with app.lock:
                         app.engine.window_moments = window_moments
                         app.engine._trim_window()
@@ -426,6 +437,8 @@ def make_handler(app: SWISAppState):
                             send_ev({"type": "token", "delta": delta})
 
                         def on_beat(chunk_text: str, tag: str) -> None:
+                            if app.cancel_event.is_set():
+                                return
                             beat_idx[0] += 1
                             visible_so_far[0] += " " + chunk_text
                             app.engine.ingest_thought_chunk(chunk_text, label=f"beat {beat_idx[0]} ({tag})")
@@ -476,11 +489,12 @@ def make_handler(app: SWISAppState):
                             "beat_tokens": beat_tokens,
                             "on_token": on_tok,
                             "on_beat": on_beat if beat_tokens > 0 else None,
+                            "stop_check": app.cancel_event.is_set,
                         }
                         if isinstance(app.engine, DualStreamEngineInstruct) or app.preset == "glimmer30b":
                             sub_kwargs["temperature"] = 0.6
-                        reply = app.engine.stream_subject_output(suffix, **sub_kwargs)
-                        send_ev({"type": "done", "reply": reply})
+                        reply = "" if app.cancel_event.is_set() else app.engine.stream_subject_output(suffix, **sub_kwargs)
+                        send_ev({"type": "done", "reply": reply, "stopped": app.cancel_event.is_set()})
                 except Exception as exc:
                     send_ev({"type": "error", "message": str(exc)})
                 return

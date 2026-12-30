@@ -906,6 +906,7 @@ class DualStreamEngineGlimmer30B:
         beat_tokens: int = 36,
         on_token=None,
         on_beat=None,
+        stop_check=None,
     ) -> str:
         """
         Glimmer 30B Subject autoregressive generation with KV caching:
@@ -969,6 +970,8 @@ class DualStreamEngineGlimmer30B:
             return self.tok_x.decode(ids, skip_special_tokens=True)
 
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             if rep_penalty > 1.0 and gen_ids:
                 for pid in set(gen_ids):
                     lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
@@ -1019,7 +1022,8 @@ class DualStreamEngineGlimmer30B:
             lg = glimmer_lm_head_logits(lm_head, hn_1[:, -1, :], cfg_x, cast_fp32=True)[0]
 
         reply = _decode_clean(gen_ids).strip()
-        if on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
+        was_stopped = bool(stop_check is not None and stop_check())
+        if (not was_stopped) and on_beat is not None and beat_tokens > 0 and beat_tok_count >= 12:
             tail = reply[beat_start_char:].replace("<think>", "").replace("</think>", "").strip()
             if len(tail) >= 12:
                 on_beat(tail, "final")

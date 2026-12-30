@@ -70,6 +70,8 @@
   .btn.primary { background: #0ea5e9; border-color: #0ea5e9; color: #04131d; }
   .btn.primary:hover { background: #38bdf8; color: #04131d; }
   .btn.danger:hover { border-color: var(--red); color: var(--red); }
+  .btn.stop-active { background: #dc2626; border-color: #ef4444; color: #fff; }
+  .btn.stop-active:hover { background: #ef4444; border-color: #fca5a5; color: #fff; }
 
   main { flex: 1; overflow: hidden; display: flex; flex-direction: column; }
   .tab-view { display: none; flex: 1; overflow: hidden; }
@@ -298,8 +300,9 @@
           </div>
         </div>
         <div class="composer">
-          <textarea id="chatInput" placeholder="Ask a question (Enter to send, Shift+Enter for newline)..."></textarea>
+          <textarea id="chatInput" placeholder="Ask a question (Enter to send, Shift+Enter for newline, Esc to stop)..."></textarea>
           <button class="btn primary" id="btnSend">Send</button>
+          <button class="btn stop-active" id="btnStop" style="display:none;" data-tip="Interrupt generation cleanly on the very next token (shortcut: Esc). || Details: Sets server cancel_event so GPU generation stops immediately and releases the lock.">Stop</button>
         </div>
       </div>
 
@@ -653,6 +656,14 @@ function makeBeatCard(ev, isIntake) {
   return card;
 }
 
+async function stopGeneration() {
+  if (!state.busy) return;
+  const btnStop = document.getElementById("btnStop");
+  btnStop.textContent = "Stopping...";
+  btnStop.disabled = true;
+  try { await fetch("/api/stop", { method: "POST" }); } catch (_) {}
+}
+
 async function sendChat() {
   if (state.busy) return;
   const input = document.getElementById("chatInput");
@@ -660,7 +671,11 @@ async function sendChat() {
   if (!text) return;
   input.value = "";
   state.busy = true;
-  document.getElementById("btnSend").disabled = true;
+  document.getElementById("btnSend").style.display = "none";
+  const btnStop = document.getElementById("btnStop");
+  btnStop.style.display = "inline-block";
+  btnStop.textContent = "Stop";
+  btnStop.disabled = false;
 
   const chatLog = document.getElementById("chatLog");
   const compLog = document.getElementById("compLog");
@@ -735,6 +750,9 @@ async function sendChat() {
           compLog.scrollTop = compLog.scrollHeight;
         } else if (ev.type === "done") {
           state.lastReply = ev.reply || rawSubj;
+          if (ev.stopped) {
+            sDiv.insertAdjacentHTML("beforeend", `<div style="margin-top:6px;font-family:var(--mono);font-size:11px;color:var(--red);">[interrupted by user]</div>`);
+          }
           streamEnded = true;
         } else if (ev.type === "error") {
           sDiv.innerHTML = `<span style="color:var(--red);">Error: ${esc(ev.message)}</span>`;
@@ -747,11 +765,20 @@ async function sendChat() {
     sDiv.innerHTML = `<span style="color:var(--red);">Request failed: ${esc(e)}</span>`;
   } finally {
     state.busy = false;
+    document.getElementById("btnSend").style.display = "inline-block";
     document.getElementById("btnSend").disabled = false;
+    const btnStop = document.getElementById("btnStop");
+    btnStop.style.display = "none";
+    btnStop.textContent = "Stop";
+    btnStop.disabled = false;
   }
 }
 
 document.getElementById("btnSend").onclick = sendChat;
+document.getElementById("btnStop").onclick = stopGeneration;
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && state.busy) stopGeneration();
+});
 document.getElementById("chatInput").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
 });

@@ -552,6 +552,7 @@ class DualStreamEngine06B:
         beat_tokens: int = 0,
         on_token=None,
         on_beat=None,
+        stop_check=None,
     ) -> str:
         """
         mode='open'   -> normal autoregressive continuation on full raw conversation text.
@@ -567,6 +568,8 @@ class DualStreamEngine06B:
             beat_start_char = 0
             beat_tok_count = 0
             for step in range(max_new_tokens):
+                if stop_check is not None and stop_check():
+                    break
                 cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
                 hn, _, _, _ = self._q3_fwd(self.subj, emb_x(cur), self.mem_k_x, self.mem_v_x, new_pos_start=Me)
                 lg = self.subj.lm_head(hn)[0, -1].float()
@@ -613,6 +616,8 @@ class DualStreamEngine06B:
         beat_start_char = 0
         beat_tok_count = 0
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             if rep_penalty > 1.0 and gen_ids:
                 for pid in set(gen_ids):
                     lg[pid] = lg[pid] / rep_penalty if lg[pid] > 0 else lg[pid] * rep_penalty
@@ -928,7 +933,7 @@ class DualStreamEngineInstruct:
     def stream_subject_output(
         self, prompt_suffix: str = "", *, mode: str = "open", max_new_tokens: int = 320,
         rep_penalty: float = 1.08, temperature: float = 0.6, top_p: float = 0.95, top_k: int = 20,
-        beat_tokens: int = 36, on_token=None, on_beat=None,
+        beat_tokens: int = 36, on_token=None, on_beat=None, stop_check=None,
     ) -> str:
         stop_ids = _stop_token_ids(self.tok_x)
         if mode == "walled":
@@ -940,6 +945,8 @@ class DualStreamEngineInstruct:
             beat_start_char = 0
             beat_tok_count = 0
             for step in range(max_new_tokens):
+                if stop_check is not None and stop_check():
+                    break
                 cur = torch.tensor([gen_ids], device=self.device, dtype=torch.long)
                 hn, _, _, _ = self._gqa_fwd(self.subj, emb_x(cur), self.mem_k_x, self.mem_v_x, new_pos_start=Me)
                 lg = self.subj.lm_head(hn)[0, -1].float()
@@ -1014,6 +1021,8 @@ class DualStreamEngineInstruct:
         beat_tok_count = 0
         closed_think_fired = False
         for step in range(max_new_tokens):
+            if stop_check is not None and stop_check():
+                break
             for bid in always_ban_ids:
                 lg[bid] = -1e9
             if think_open_id is not None and (think_opened or not self.enable_thinking):
